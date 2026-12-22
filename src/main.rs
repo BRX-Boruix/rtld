@@ -25,7 +25,7 @@ extern crate alloc;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use boruix_std::{args, println};
+use boruix_std::{args_posix, println};
 
 const PAGE: u64 = 4096;
 
@@ -762,9 +762,13 @@ fn builtin_symbol(name: &str) -> Option<u64> {
 
 #[boruix_std::main]
 fn main() {
-    let argv: Vec<&[u8]> = args().collect();
+    // **必须用 args_posix()**：`args()` 是入口块原样（argv[0]=整条命令行、无命令行时为空），
+    // 而内核 ABI 给的是 argc=1 + 整条命令行 ⇒ 直接取 args() 拿不到可分派的参数。
+    let argv: Vec<&[u8]> = args_posix().collect();
     println!("[rtld] BORUIX 用户态动态链接器（阶段 5 / 3P5-1）");
-    let Some(raw_path) = argv.first() else {
+    // **skip argv[0]**：`args_posix()` 的 `argv[0]` 是**本程序的路径**（POSIX 惯例），
+    // 真正的目标程序在 `argv[1]`。此前用 `first()` 会把 rtld 自己当成目标去装载。
+    let Some(raw_path) = argv.get(1) else {
         println!("[rtld] 用法: rtld <program> [symbol]");
         return;
     };
