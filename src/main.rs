@@ -144,9 +144,12 @@ const DT_STRSZ: u64 = 10;
 const DT_SYMENT: u64 = 11;
 const DT_JMPREL: u64 = 23;
 
+const R_X86_64_64: u32 = 1;
+const R_X86_64_COPY: u32 = 5;
 const R_X86_64_GLOB_DAT: u32 = 6;
 const R_X86_64_JUMP_SLOT: u32 = 7;
 const R_X86_64_RELATIVE: u32 = 8;
+const R_X86_64_IRELATIVE: u32 = 37;
 
 /// 该 DT tag 的值是否为**虚拟地址**（装载后须加基址才能解引用）。
 ///
@@ -412,6 +415,46 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
         match r_type {
             R_X86_64_RELATIVE => {
                 unsafe { *((obj.base + r_offset) as *mut u64) = obj.base.wrapping_add(r_addend) };
+                n += 1;
+            }
+            // 绝对地址：S + A（符号地址 + 加数）。
+            R_X86_64_64 => {
+                let s = symtab + (r_sym as u64) * 24;
+                let st_name = unsafe { *(s as *const u32) } as u64;
+                let name = unsafe { read_cstr(strtab + st_name) };
+                let Some(addr) = resolve(objs, &name) else {
+                    return Err(alloc::format!("未定义符号 {}", name));
+                };
+                unsafe { *((obj.base + r_offset) as *mut u64) = addr.wrapping_add(r_addend) };
+                n += 1;
+            }
+            // 拷贝重定位：把定义方那份数据拷进本对象的 .bss 槽（大小取 st_size）。
+            // 典型来源：共享库里被导出、主程序里同名未初始化的全局变量。
+            R_X86_64_COPY => {
+                let s = symtab + (r_sym as u64) * 24;
+                let st_name = unsafe { *(s as *const u32) } as u64;
+                let st_size = unsafe { *((s + 16) as *const u64) };
+                let name = unsafe { read_cstr(strtab + st_name) };
+                let Some(addr) = resolve(objs, &name) else {
+                    return Err(alloc::format!("未定义符号 {}", name));
+                };
+                if st_size > 0 {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            addr as *const u8,
+                            (obj.base + r_offset) as *mut u8,
+                            st_size as usize,
+                        )
+                    };
+                }
+                n += 1;
+            }
+            // 间接相对：调用 (base + A) 处的解析函数，把返回值写回。
+            // 用于 ifunc（同一符号按运行时条件选实现）。
+            R_X86_64_IRELATIVE => {
+                let f: extern "C" fn() -> u64 = unsafe { core::mem::transmute(obj.base + r_addend) };
+                let v = f();
+                unsafe { *((obj.base + r_offset) as *mut u64) = v };
                 n += 1;
             }
             R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT => {
