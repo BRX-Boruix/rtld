@@ -335,16 +335,19 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
                 return Err(alloc::format!("mmap_file_fixed(0x{:x},off=0x{:x},len=0x{:x},prot={}) 失败: {:?}", start, foff, len, prot, e));
             }
         }
-    }
-    let _ = boruix_std::libsys::close(fd);
-
-    for p in &loads {
-        let start = align_down(base + (p.p_vaddr - min_va));
-        let end = align_up(base + (p.p_vaddr - min_va) + p.p_memsz);
-        if let Err(e) = boruix_std::libsys::mprotect(start, end - start, prot_of(p.p_flags)) {
-            return Err(alloc::format!("mprotect(0x{:x}) 失败: {:?}", start, e));
+        // **权限收紧必须用与映射相同的边界**（2026-12-22 实测得出的结论）：
+        // 内核 `protect_user` 要求区间落在**单个已有区域内**，而本循环为每段各建一个区域；
+        // 用同一组 start/len 必然命中。此前用未裁剪的 `align_up(va+memsz)` 会跨出本段区域，
+        // 得到 `mprotect(...) 失败: NotFound`。
+        if let Err(e) = boruix_std::libsys::mprotect(start, len, prot_of(p.p_flags)) {
+            let _ = boruix_std::libsys::close(fd);
+            return Err(alloc::format!("mprotect(0x{:x},0x{:x}) 失败: {:?}", start, len, e));
         }
     }
+    println!("[rtld-DIAG] {} segments mapped, base=0x{:x}", order.len(), base);
+    let _ = boruix_std::libsys::close(fd);
+
+    // 权限收紧已并入上面的映射循环（用同一组边界）。
     let dyn_va = phdrs
         .iter()
         .find(|p| p.p_type == 2)
@@ -668,6 +671,7 @@ pub extern "C" fn dlopen(path: *const u8, flags: i32) -> *mut u8 {
     // 新对象的符号解析在**加入全局表之后**做：这样它能看见全局作用域，也能被看见。
     // （对已装载对象重复解析是**幂等**的：RELATIVE/GLOB_DAT/JUMP_SLOT 都写入同一值。）
     let objs = unsafe { &*core::ptr::addr_of!(OBJECTS) };
+    println!("[rtld-DIAG] objects loaded: {}", objs.len());
     if let Err(e) = relocate_all(objs) {
         // 失败即回滚：对象已入表且映射已建立。若只返回 NULL 而不清理，就会留下
         // 一个「表里有、句柄无人知」的对象——地址空间泄漏，且后续对同一路径的
