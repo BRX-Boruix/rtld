@@ -366,15 +366,25 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
     })
 }
 
-/// 在目录 `dir` 与 `/lib` 中查找共享库。
+/// 查找共享库：**程序目录优先，其次系统目录**（Windows DLL 搜索语义）。
+///
+/// 顺序：
+///   1. `{程序目录}/{name}` —— 程序**自带的**库（可私有化版本、可随程序分发）；
+///   2. `/libraries/{name}` —— **系统附带**的公共库（全系统一套，统一升级）。
+///
+/// 为什么程序目录优先：这是「同一个程序带不同版本库就能跑不同版本」的前提。
+/// 反过来（系统优先）会让程序自带的库永远用不上，私有化就无从谈起。
+///
+/// 诚实边界：本函数**只查这两个位置**，没有 `LD_LIBRARY_PATH` 之类的环境覆盖，
+/// 也没有 Windows 那种「System32 → 已加载模块」的多级回退。要扩展应在此单点加。
 fn find_library(name: &str, dir: &str) -> Option<String> {
-    let c1 = alloc::format!("{}/{}", dir, name);
-    if boruix_std::libsys::stat(&c1).is_ok() {
-        return Some(c1);
+    let own = alloc::format!("{}/{}", dir, name);
+    if boruix_std::libsys::stat(&own).is_ok() {
+        return Some(own);
     }
-    let c2 = alloc::format!("/lib/{}", name);
-    if boruix_std::libsys::stat(&c2).is_ok() {
-        return Some(c2);
+    let sys = alloc::format!("/libraries/{}", name);
+    if boruix_std::libsys::stat(&sys).is_ok() {
+        return Some(sys);
     }
     None
 }
