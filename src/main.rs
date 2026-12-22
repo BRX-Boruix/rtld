@@ -275,25 +275,69 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
     // 页对齐后再作为请求长度：munmap 要求长度是 4KiB 整数倍，故这里算出的值
     // 必须同时用于 mmap 与 munmap，不能只在装载时算一次、卸载时另算一次。
     let span = align_up(max_va - min_va);
-    let base = match boruix_std::libsys::mmap_prot(span, 1 | 2) {
+    // A2-2：探测基址后逐段固定映射；只读段直接从文件映射，跨进程共享物理页。
+    let base = match boruix_std::libsys::mmap_prot(span, 3) {
         Ok(a) => a,
-        Err(e) => return Err(alloc::format!("mmap({}) 失败: {:?}", span, e)),
+        Err(e) => return Err(alloc::format!("探测 span({}) 失败: {:?}", span, e)),
     };
-    for p in &loads {
-        let dst = base + (p.p_vaddr - min_va);
-        let src_off = p.p_offset as usize;
-        let filesz = p.p_filesz as usize;
-        if src_off + filesz > image.len() {
-            return Err("段内容越界".to_string());
+    let _ = boruix_std::libsys::munmap(base, span);
+    let fd = match boruix_std::libsys::open(
+        path,
+        boruix_std::libsys::OpenFlags::READ_ONLY,
+        boruix_std::libsys::Permissions { readable: false, writable: false, executable: false, system_only: false },
+    ) {
+        Ok(f) => f,
+        Err(e) => return Err(alloc::format!("open({}) 失败: {:?}", path, e)),
+    };
+    let mut order: Vec<usize> = (0..loads.len()).collect();
+    order.sort_by_key(|&k| loads[k].p_vaddr);
+    for (pos, &idx) in order.iter().enumerate() {
+        let p = loads[idx];
+        let seg_va = base + (p.p_vaddr - min_va);
+        let start = align_down(seg_va);
+        let mut end = align_up(seg_va + p.p_memsz);
+        if pos + 1 < order.len() {
+            let nx_start = align_down(base + (loads[order[pos + 1]].p_vaddr - min_va));
+            if nx_start < end { end = nx_start; }
         }
-        unsafe {
-            core::ptr::copy_nonoverlapping(image.as_ptr().add(src_off), dst as *mut u8, filesz);
-            let bss = (p.p_memsz - p.p_filesz) as usize;
-            if bss > 0 {
-                core::ptr::write_bytes((dst + p.p_filesz) as *mut u8, 0, bss);
+        if end <= start { continue; }
+        let len = end - start;
+        if p.p_flags & 2 != 0 {
+            if let Err(e) = boruix_std::libsys::mmap_fixed(start, len, 3) {
+                let _ = boruix_std::libsys::close(fd);
+                return Err(alloc::format!("mmap_fixed(0x{:x}) 失败: {:?}", start, e));
+            }
+            if p.p_offset as usize + p.p_filesz as usize > image.len() {
+                let _ = boruix_std::libsys::close(fd);
+                return Err("段内容越界".to_string());
+            }
+            let c_lo = core::cmp::max(seg_va, start);
+            let c_hi = core::cmp::min(seg_va + p.p_filesz, end);
+            if c_hi > c_lo {
+                unsafe {
+                    let n = (c_hi - c_lo) as usize;
+                    let src = image.as_ptr().add((p.p_offset + (c_lo - seg_va)) as usize);
+                    core::ptr::copy_nonoverlapping(src, c_lo as *mut u8, n);
+                }
+            }
+            let z_lo = core::cmp::max(seg_va + p.p_filesz, start);
+            let z_hi = core::cmp::min(seg_va + p.p_memsz, end);
+            if z_hi > z_lo { unsafe { core::ptr::write_bytes(z_lo as *mut u8, 0, (z_hi - z_lo) as usize) }; }
+        } else {
+            if p.p_offset % 4096 != p.p_vaddr % 4096 {
+                let _ = boruix_std::libsys::close(fd);
+                return Err(alloc::format!("段 0x{:x} p_offset/p_vaddr 页内不一致", p.p_vaddr));
+            }
+            let foff = align_down(p.p_offset) + (start - align_down(seg_va));
+            let prot = 1u64 | if p.p_flags & 1 != 0 { 4 } else { 0 };
+            if let Err(e) = boruix_std::libsys::mmap_file_fixed(fd, foff, len, prot, start) {
+                let _ = boruix_std::libsys::close(fd);
+                return Err(alloc::format!("mmap_file_fixed(0x{:x},off=0x{:x},len=0x{:x},prot={}) 失败: {:?}", start, foff, len, prot, e));
             }
         }
     }
+    let _ = boruix_std::libsys::close(fd);
+
     for p in &loads {
         let start = align_down(base + (p.p_vaddr - min_va));
         let end = align_up(base + (p.p_vaddr - min_va) + p.p_memsz);
