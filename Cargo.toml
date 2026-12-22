@@ -13,3 +13,10 @@ boruix_std = { path = "../sdk/boruix_std/boruix_std" }
 # rtld 必须能独立跑起来，故它**自己**不做动态链接（静态镜像）。
 [profile.dev]
 panic = "abort"
+# **本地开发用**：boruix_std 把 libsys 声明为 git 依赖，于是本地 libsys 的改动
+# 永远看不到（cargo 会用远端版本）——实测导致 rtld 编不出来
+# （`cannot find type PosixArgv in crate libsys`，因为远端是旧版）。
+# 下面这条 patch 把该 git 源指向本地工作副本，使本地改动立即生效。
+# 第三方工程**不会**带这段（他们本就该用远端已发布的版本）。
+[patch."https://github.com/BRX-Boruix/libsys"]
+libsys = { path = "../libsys" }

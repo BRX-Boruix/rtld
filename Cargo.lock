@@ -31,7 +31,6 @@ dependencies = [
 [[package]]
 name = "libsys"
 version = "0.1.0"
-source = "git+https://github.com/BRX-Boruix/libsys#dd9f79cbb8698caf7ff6755cef912fd27ce65294"
 dependencies = [
  "buddy_system_allocator",
 ]
