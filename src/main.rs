@@ -764,6 +764,41 @@ fn setup_tls(objs: &[Object]) -> Result<(), String> {
         return Err(alloc::format!("set_fs_base(0x{:x}) 失败: {:?}", tp, e));
     }
     println!("[rtld] TLS: {} 字节，TP=0x{:x}", total, tp);
+
+    // ---- 把「派生线程怎么建块」交给 libc ----
+    //
+    // 内核给新线程的 fs_base 取自**主镜像**的 PT_TLS；动态程序的主镜像自己没有 PT_TLS
+    // （块在各 .so 里），所以新线程起来时 fs_base == 0，一碰 __thread 就 #PF。
+    // 修法在用户态：把布局留给 rtld（它才知道），把「建块动作」的**函数地址**写进 libc 的
+    // `__boruix_tls_ops[0]`，libc 的线程引导先调它再进线程体。
+    //
+    // 为什么用「查找目标对象 + 写内存」而不是共享数据符号：数据符号要靠符号插入生效，
+    // 而 -shared 下取址是否真的走 GOT 是编译器/链接器的自由。显式写入没有隐含假设。
+    unsafe {
+        let mut n = 0usize;
+        for o in objs {
+            if o.tls_off == 0 || n >= TLS_DESC_MAX {
+                continue;
+            }
+            TLS_DESC[n * 4] = o.tls_off;
+            TLS_DESC[n * 4 + 1] = o.tls_size;
+            TLS_DESC[n * 4 + 2] = o.tls_filesz;
+            TLS_DESC[n * 4 + 3] = o.tls_init;
+            n += 1;
+        }
+        TLS_DESC_N = n as u64;
+        TLS_TOTAL = total;
+    }
+    let desc_n = unsafe { TLS_DESC_N };
+    match find_defined(objs, "__boruix_tls_ops") {
+        Some(a) => unsafe {
+            let p = a as *mut u64;
+            core::ptr::write_volatile(p, tls_thread_build as *const () as u64);
+            core::ptr::write_volatile(p.add(1), total);
+            println!("[rtld] 派生线程 TLS：已注入 ops=0x{:x}（{} 个模块，共 {} 字节）", a, desc_n, total);
+        },
+        None => println!("[rtld] 提示：本程序未提供 __boruix_tls_ops，派生线程不会自动建 TLS"),
+    }
     Ok(())
 }
 
@@ -1077,6 +1112,77 @@ pub extern "C" fn dlerror() -> *const u8 {
         }
         None => core::ptr::null(),
     }
+}
+
+/// 每模块 TLS 布局：`(tls_off, tls_size, tls_filesz, tls_init)` 四元一组。
+///
+/// **只有 rtld 知道它**（每个 `.so` 领到哪块、初始镜像在哪），所以「怎么给派生线程建块」
+/// 必须由 rtld 实现；libc 那边只留一个**注入口**（`__boruix_tls_ops`）。
+const TLS_DESC_MAX: usize = 32;
+static mut TLS_DESC: [u64; TLS_DESC_MAX * 4] = [0; TLS_DESC_MAX * 4];
+static mut TLS_DESC_N: u64 = 0;
+static mut TLS_TOTAL: u64 = 0;
+
+/// 给**派生线程**新建一块模块级 TLS，并把 `fs_base` 指过去。返回 0 成功。
+///
+/// 语义：**按初始镜像重建**，不是拷父线程的现值——线程启动时看到 `__thread` 变量的
+/// 初始值（与 pthread 一致），父线程改过的值不会漏给子线程。
+///
+/// 由 libc 的 `__boruix_tls_thread_init()` 经 `__boruix_tls_ops[0]` 调到这里
+/// （rtld 在装载结束时把自己的函数地址写进那个槽）。
+pub extern "C" fn tls_thread_build() -> i64 {
+    let total = unsafe { TLS_TOTAL };
+    if total == 0 {
+        return 0; // 没有任何模块带 PT_TLS：无事可做
+    }
+    const SLACK: u64 = 64;
+    let area = align_up_to(total + SLACK, 4096);
+    let base = match boruix_std::libsys::mmap_prot(area, 3) {
+        Ok(a) => a,
+        Err(_) => return -1,
+    };
+    let tp = base + total;
+    unsafe {
+        // TCB 头（与主线程 setup_tls 同一约定，缺它 %fs:0 读到 0 ⇒ 负地址 #PF）
+        core::ptr::write_volatile(tp as *mut u64, tp);
+        core::ptr::write_volatile((tp + 8) as *mut u64, 0);
+        core::ptr::write_volatile((tp + 16) as *mut u64, tp);
+        let n = TLS_DESC_N as usize;
+        for k in 0..n {
+            let off = TLS_DESC[k * 4];
+            let size = TLS_DESC[k * 4 + 1];
+            let filesz = TLS_DESC[k * 4 + 2];
+            let init = TLS_DESC[k * 4 + 3];
+            let dst = tp - off;
+            if filesz > 0 {
+                core::ptr::copy_nonoverlapping(init as *const u8, dst as *mut u8, filesz as usize);
+            }
+            if size > filesz {
+                core::ptr::write_bytes((dst + filesz) as *mut u8, 0, (size - filesz) as usize);
+            }
+        }
+    }
+    match boruix_std::libsys::set_fs_base(tp) {
+        Ok(()) => 0,
+        Err(_) => -2,
+    }
+}
+
+/// 在**已装载对象**里找某个名字的定义（**不查内置表**）。
+///
+/// 与 `resolve` 的区别就是这一条：注入时我要的是「那个对象里的那块数据」本身，
+/// 而不是全局作用域里第一个同名符号（那可能就是内置表里的函数）。
+fn find_defined(objs: &[Object], name: &str) -> Option<u64> {
+    for o in objs.iter() {
+        for si in 1..o.nsyms() {
+            if let Some((n, val, shndx)) = o.sym(si) {
+                if shndx != 0 && n == name {
+                    return Some(o.base + val);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// rtld 自己提供给被装载程序的符号（`resolve` 的**内置表**）。
