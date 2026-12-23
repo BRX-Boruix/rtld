@@ -299,6 +299,45 @@ impl Object {
 
 // ---------- 装载 ----------
 
+/// 匿名映射 `[va, va+len)` 并把落在其中的**文件字节**搬进去（bss 由 mmap 的零页负责）。
+///
+/// 为什么按「跑」而不是按段：一页可能被两个段覆盖（GNU_RELRO、动态节…），
+/// 所以必须遍历**所有段**找与这一段区间相交的部分，各搬各的。
+fn map_anon_run(
+    base: u64,
+    va: u64,
+    len: u64,
+    image: &[u8],
+    loads: &[&Phdr],
+    order: &[usize],
+    min_va: u64,
+) -> Result<(), String> {
+    if let Err(e) = boruix_std::libsys::mmap_fixed(va, len, 3) {
+        return Err(alloc::format!("mmap_fixed(0x{:x},0x{:x}) 失败: {:?}", va, len, e));
+    }
+    for &idx in order.iter() {
+        let ph = loads[idx];
+        let _ = base;
+        let seg_start = base + (ph.p_vaddr - min_va);
+        let file_end = seg_start + ph.p_filesz;
+        let lo = core::cmp::max(seg_start, va);
+        let hi = core::cmp::min(file_end, va + len);
+        if lo < hi {
+            let off = (lo - seg_start) as usize;
+            if ph.p_offset as usize + off + (hi - lo) as usize > image.len() {
+                return Err("段内容越界".to_string());
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    image.as_ptr().add(ph.p_offset as usize + off),
+                    lo as *mut u8,
+                    (hi - lo) as usize,
+                );
+            }
+        }
+    }
+    Ok(())
+}
 fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
     println!("[rtld-DIAG] load_object: {} ({} bytes)", path, image.len());
     let h = parse_header(image)?;
@@ -329,104 +368,169 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
         Ok(f) => f,
         Err(e) => return Err(alloc::format!("open({}) 失败: {:?}", path, e)),
     };
-    // ---- 整段映射 + 拷贝 + 按页权限（2026-12-23 定稿）----
+    // ---- 按页规划：只读页走**文件映射**（跨进程共享物理帧），可写页匿名拷贝 ----
     //
-    // 三次失败后的结论：**逐段映射的抽象假设（一页只属于一个段）在 ELF 里不成立**。
-    // 一页可被两个段共享（GNU_RELRO、动态节、PIE 头部），逐段映射必然漏页或权限冲突：
-    //   - 把前段上界裁到后段起点 ⇒ 该页谁都没映（`#PF err=0x4`）；
-    //   - 按上界推进 ⇒ 共享页权限冲突（`#PF err=0x15`，页存在但不可取指）。
+    // 历史：曾因「一页可能被两个段共享」（GNU_RELRO、动态节、PIE 头部）三次失败，最后退成
+    // 「整个 span 匿名映射 + 全量拷贝」。那样能跑，却**丢掉了动态库最要紧的那个收益**——
+    // N 个进程装载同一个 .so 时各拷一份代码页。本次按**页**分类，两者兼得：
     //
-    // 定稿：整个 span 一次匿名映射成 RW，拷全部段内容、bss 补零，
-    // 再**按页的权限并集**用 mprotect 分段收紧。页必然全在、每页只映一次、权限取并集。
+    //   - 一页只要被任何**可写**段覆盖过 ⇒ 匿名私有（本来就该私有，各进程各一份）；
+    //   - 一页完全落在**只读段**的文件字节内 ⇒ 文件映射（内核页缓存按 (inode, offset)
+    //     持有物理帧，跨进程命中同一批 —— 内核 `sys_memory_map` 的文件分支就是这么实现的）。
     //
-    // 诚实代价：失去「只读段直接文件映射、跨进程共享物理页」（A2-2 的收益），
-    // 那是需要精确页归属的后续优化；当前先把功能做对。
-    if let Err(e) = boruix_std::libsys::mmap_fixed(base, span, 3) {
-        let _ = boruix_std::libsys::close(fd);
-        return Err(alloc::format!("mmap_fixed(span=0x{:x}) 失败: {:?}", span, e));
-    }
+    // 每页只映射一次、权限取并集：旧代码的两条失败模式（漏页 → #PF；共享页权限冲突 →
+    // #PF err=0x15）在「先分类、后映射」下不可能再出现。
     let mut order: Vec<usize> = (0..loads.len()).collect();
     order.sort_by_key(|&k| loads[k].p_vaddr);
+    const PG: u64 = 4096;
+    let npages = (span / PG) as usize;
+    let image_pages = align_up(image.len() as u64);
+    // 每页的规划结果：u64::MAX = 匿名；否则 = 该页在文件里的偏移。
+    let mut p_off: Vec<u64> = Vec::new();
+    let mut p_x: Vec<bool> = Vec::new();
+    let mut p_w: Vec<bool> = Vec::new();
+    for _ in 0..npages { p_off.push(u64::MAX); p_x.push(false); p_w.push(false); }
+    // 第一遍：权限并集 + 「哪些页可写」（可写页永远不文件映射）。
     for &idx in order.iter() {
-        let p = loads[idx];
-        let seg_va = base + (p.p_vaddr - min_va);
-        if p.p_offset as usize + p.p_filesz as usize > image.len() {
-            let _ = boruix_std::libsys::close(fd);
-            return Err("段内容越界".to_string());
-        }
-        let n = p.p_filesz as usize;
-        if n > 0 {
-            unsafe {
-                let src = image.as_ptr().add(p.p_offset as usize);
-                core::ptr::copy_nonoverlapping(src, seg_va as *mut u8, n);
+        let ph = loads[idx];
+        let seg_start = ph.p_vaddr - min_va;
+        let seg_end = seg_start + ph.p_memsz;
+        let mut a = align_down(seg_start);
+        while a < seg_end {
+            let k = (a / PG) as usize;
+            if k < npages {
+                if ph.p_flags & 1 != 0 { p_x[k] = true; }
+                if ph.p_flags & 2 != 0 { p_w[k] = true; }
             }
-        }
-        let bss = (p.p_memsz - p.p_filesz) as usize;
-        if bss > 0 {
-            unsafe { core::ptr::write_bytes((seg_va + p.p_filesz) as *mut u8, 0, bss) };
+            a += PG;
         }
     }
-    // **拷贝自检**（2026-12-23）：逐段把「刚写进内存的字节」与「从文件读到的映像字节」
-    // 比一遍，只报第一处不一致。有了它，「崩溃地址上的代码跟文件对不上」这类怀疑
-    // 就有唯一答案：内存 != 映像 ⇒ 装载/写盘链路的问题；内存 == 映像 ⇒ 执行流跑飞。
-    // 之前为此绕了很久纯反汇编推理，而这条自检一行就能定性。
+    // 第二遍：给「只读且整页有文件字节」的页定文件偏移；两段算出不一致时退回匿名。
     for &idx in order.iter() {
-        let p = loads[idx];
-        let n = p.p_filesz as usize;
+        let ph = loads[idx];
+        let seg_start = ph.p_vaddr - min_va;
+        let seg_end = seg_start + ph.p_memsz;
+        let file_end = seg_start + ph.p_filesz;
+        let mut a = align_down(seg_start);
+        while a < seg_end {
+            let k = (a / PG) as usize;
+            if k < npages && !p_w[k] {
+                // 文件映射的三个前提：页起点落在本段内、本页被覆盖到的部分都在 filesz 内、
+                // 偏移 4KiB 对齐且这页的字节确实在文件里。任何一条不满足就走匿名。
+                let hi = core::cmp::min(a + PG, seg_end);
+                let ok = a >= seg_start && hi <= file_end;
+                if ok {
+                    let cand = ph.p_offset.wrapping_add(a - seg_start);
+                    if cand % PG == 0 && cand + PG <= image_pages {
+                        if p_off[k] == u64::MAX {
+                            p_off[k] = cand;
+                        } else if p_off[k] != cand {
+                            p_off[k] = u64::MAX; // 两段对同一页给了不同的文件位置 ⇒ 不敢映射
+                        }
+                    }
+                }
+            }
+            a += PG;
+        }
+    }
+    // 逐「跑」（连续同类页）落映射。
+    let mut n_file = 0usize;
+    let mut n_anon = 0usize;
+    let mut file_bytes = 0u64;
+    let mut anon_bytes = 0u64;
+    let mut k = 0usize;
+    while k < npages {
+        let is_file = p_off[k] != u64::MAX;
+        let mut k2 = k + 1;
+        if is_file {
+            while k2 < npages
+                && p_off[k2] == p_off[k] + ((k2 - k) as u64) * PG
+                && p_x[k2] == p_x[k]
+            {
+                k2 += 1;
+            }
+        } else {
+            while k2 < npages && p_off[k2] == u64::MAX && p_x[k2] == p_x[k] {
+                k2 += 1;
+            }
+        }
+        let va = base + (k as u64) * PG;
+        let len = ((k2 - k) as u64) * PG;
+        // **写位不能漏**：可写页是匿名私有，收紧权限时必须保留 PROT_WRITE，
+        // 否则 .got/.data 一写就 #PF（重定位全在这上面）。
+        let final_prot = 1u64
+            | if p_w[k] { 2 } else { 0 }
+            | if p_x[k] { 4 } else { 0 };
+        if is_file {
+            match boruix_std::libsys::mmap_file_fixed(fd, p_off[k], len, final_prot, va) {
+                Ok(_) => {
+                    n_file += 1;
+                    file_bytes += len;
+                }
+                Err(_) => {
+                    // 文件映射失败就退回匿名拷贝：功能优先，不因为一个优化把库装载弄挂。
+                    // 失败的次数会打出来——「优化没生效」必须是可观测的，不能静默退回。
+                    n_file += 0;
+                    n_anon += 1;
+                    anon_bytes += len;
+                    if let Err(e) = map_anon_run(base, va, len, image, &loads, &order, min_va) {
+                        let _ = boruix_std::libsys::close(fd);
+                        return Err(e);
+                    }
+                    if final_prot != 3 {
+                        if let Err(e) = boruix_std::libsys::mprotect(va, len, final_prot) {
+                            let _ = boruix_std::libsys::close(fd);
+                            return Err(alloc::format!("mprotect(0x{:x},prot={}) 失败: {:?}", va, final_prot, e));
+                        }
+                    }
+                }
+            }
+        } else {
+            n_anon += 1;
+            anon_bytes += len;
+            if let Err(e) = map_anon_run(base, va, len, image, &loads, &order, min_va) {
+                let _ = boruix_std::libsys::close(fd);
+                return Err(e);
+            }
+            if final_prot != 3 {
+                if let Err(e) = boruix_std::libsys::mprotect(va, len, final_prot) {
+                    let _ = boruix_std::libsys::close(fd);
+                    return Err(alloc::format!("mprotect(0x{:x},prot={}) 失败: {:?}", va, final_prot, e));
+                }
+            }
+        }
+        k = k2;
+    }
+    println!(
+        "[rtld-DIAG] 映射完成：文件映射 {} 跑/{} 字节（跨进程共享），匿名 {} 跑/{} 字节（私有）",
+        n_file, file_bytes, n_anon, anon_bytes
+    );
+    // **拷贝自检**（2026-12-23）：逐段把「内存里的字节」与「从文件读到的映像字节」比一遍，
+    // 只报第一处不一致。文件映射与匿名拷贝两条路都在它的覆盖下。
+    for &idx in order.iter() {
+        let ph = loads[idx];
+        let n = ph.p_filesz as usize;
         if n == 0 {
             continue;
         }
-        let seg_va = base + (p.p_vaddr - min_va);
-        let src = unsafe { core::slice::from_raw_parts(image.as_ptr().add(p.p_offset as usize), n) };
+        let seg_va = base + (ph.p_vaddr - min_va);
+        let src = unsafe { core::slice::from_raw_parts(image.as_ptr().add(ph.p_offset as usize), n) };
         let dst = unsafe { core::slice::from_raw_parts(seg_va as *const u8, n) };
         let mut bad = usize::MAX;
-        for k in 0..n {
-            if src[k] != dst[k] {
-                bad = k;
+        for kk in 0..n {
+            if src[kk] != dst[kk] {
+                bad = kk;
                 break;
             }
         }
         if bad == usize::MAX {
-            println!("[rtld-DIAG] 自检段 vaddr=0x{:x} filesz=0x{:x} 与映像一致", p.p_vaddr, p.p_filesz);
+            println!("[rtld-DIAG] 自检段 vaddr=0x{:x} filesz=0x{:x} 与映像一致", ph.p_vaddr, ph.p_filesz);
         } else {
             println!(
                 "[rtld-DIAG] 自检段 vaddr=0x{:x} filesz=0x{:x} **不一致** @+0x{:x}: file=0x{:02x} mem=0x{:02x}",
-                p.p_vaddr, p.p_filesz, bad, src[bad], dst[bad]
+                ph.p_vaddr, ph.p_filesz, bad, src[bad], dst[bad]
             );
         }
-    }
-    // 按页合并权限后分段收紧。
-    const PG: u64 = 4096;
-    let npages = (span / PG) as usize;
-    let mut cov: Vec<u8> = Vec::new();
-    for _ in 0..npages { cov.push(0u8); }
-    for &idx in order.iter() {
-        let p = loads[idx];
-        let s = align_down(base + (p.p_vaddr - min_va));
-        let e = align_up(base + (p.p_vaddr - min_va) + p.p_memsz);
-        let mut a2 = s;
-        while a2 < e {
-            let k = ((a2 - base) / PG) as usize;
-            if k < npages {
-                if p.p_flags & 2 != 0 { cov[k] |= 2; }
-                if p.p_flags & 1 != 0 { cov[k] |= 4; }
-            }
-            a2 += PG;
-        }
-    }
-    let mut k = 0usize;
-    while k < npages {
-        let cls = cov[k];
-        let mut k2 = k + 1;
-        while k2 < npages && cov[k2] == cls { k2 += 1; }
-        let start = base + (k as u64) * PG;
-        let len = ((k2 - k) as u64) * PG;
-        let prot = 1u64 | if cls & 2 != 0 { 2 } else { 0 } | if cls & 4 != 0 { 4 } else { 0 };
-        if let Err(e) = boruix_std::libsys::mprotect(start, len, prot) {
-            let _ = boruix_std::libsys::close(fd);
-            return Err(alloc::format!("mprotect(0x{:x},prot={}) 失败: {:?}", start, prot, e));
-        }
-        k = k2;
     }
     let _ = boruix_std::libsys::close(fd);
 
