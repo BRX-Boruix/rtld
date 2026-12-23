@@ -73,8 +73,16 @@ fn parse_header(b: &[u8]) -> Result<ElfHeader, String> {
     if &b[0..4] != b"\x7fELF" {
         return Err("不是 ELF（魔数不符）".to_string());
     }
-    if b[4] != 2 || b[5] != 1 {
-        return Err("不是小端 ELF64".to_string());
+    // **ABI 不符要报具体项**（D5）：笼统的「不是 ELF64」会让人不知道是类别、字节序还是机器。
+    if b[4] != 2 {
+        return Err(alloc::format!("ABI 不符：ELF 类别 = {}（期望 2 = ELF64）", b[4]));
+    }
+    if b[5] != 1 {
+        return Err(alloc::format!("ABI 不符：字节序 = {}（期望 1 = 小端）", b[5]));
+    }
+    let machine = rd_u16(b, 18);
+    if machine != 62 {
+        return Err(alloc::format!("ABI 不符：e_machine = {}（期望 62 = x86-64）", machine));
     }
     Ok(ElfHeader {
         e_type: rd_u16(b, 16),
