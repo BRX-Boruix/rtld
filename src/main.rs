@@ -683,7 +683,9 @@ fn setup_tls(objs: &[Object]) -> Result<(), String> {
     if let Err(e) = boruix_std::libsys::set_fs_base(tp) {
         return Err(alloc::format!("set_fs_base(0x{:x}) 失败: {:?}", tp, e));
     }
-    println!("[rtld] TLS: {} 字节，TP=0x{:x}", total, tp);
+    let got = boruix_std::libsys::get_fs_base().unwrap_or(u64::MAX);
+    println!("[rtld] TLS: {} 字节，TP=0x{:x}，回读=0x{:x}（{}）", total, tp, got,
+        if got == tp { "一致" } else { "不一致" });
     Ok(())
 }
 
