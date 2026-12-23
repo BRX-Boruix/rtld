@@ -966,6 +966,15 @@ fn main() {
         }
     };
     let sp = (stk + PROG_STACK - 64) & !15u64;
+    // **必须写一份合法的入口块**（2026-12-23 实测）：程序入口按 System V 约定从 `[rsp]` 读
+    // `argc`、`[rsp+8]` 读 `argv`。新栈若留着未初始化内容，`user_main` 会拿 `argc=0` 与
+    // 野 `argv`，`__boruix_init_environ` 一遍历就 SIGSEGV（实测 `rip` 正落在该函数内）。
+    // 布局：argc | argv[0]=NULL | envp[0]=NULL。
+    unsafe {
+        *(sp as *mut u64) = 0;
+        *((sp + 8) as *mut u64) = 0;
+        *((sp + 16) as *mut u64) = 0;
+    }
     println!("[rtld] 程序栈 0x{:x}..0x{:x} (1 MiB)，切换到入口", stk, stk + PROG_STACK);
     unsafe {
         core::arch::asm!(
