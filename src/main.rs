@@ -159,14 +159,17 @@ fn is_dynamic_addr(tag: u64) -> bool {
     matches!(tag, 3 | 4 | 5 | 6 | 7 | 12 | 13 | 17 | 23 | 25 | 26 | 0x6ffffef5)
 }
 
-fn read_dynamic(dyn_va: u64, base: u64) -> Vec<(u64, u64)> {
+fn read_dynamic(dyn_va: u64, base: u64, min_va: u64) -> Vec<(u64, u64)> {
     let mut v = Vec::new();
     let mut p = dyn_va;
     loop {
         let tag = unsafe { *(p as *const u64) };
         let raw = unsafe { *((p + 8) as *const u64) };
         let val = if is_dynamic_addr(tag) {
-            base.wrapping_add(raw)
+            // **必须减去 min_va**：镜像映射在 `base` 对应 `min_va` 的位置，不是地址 0。
+            // 用 `base + raw` 会让所有地址类条目整体偏出 min_va（实测 DT_STRTAB 得 0x101400318，
+            // 而正确值是 0x101000318）⇒ 解引用即 SIGSEGV。
+            base.wrapping_add(raw.wrapping_sub(min_va))
         } else {
             raw
         };
@@ -205,6 +208,12 @@ unsafe fn read_cstr(mut p: u64) -> String {
 struct Object {
     path: String,
     base: u64,
+    /// **镜像偏置** = `base - min_va`。动态表与重定位里出现的地址都是**虚拟地址**，
+    /// 把它们换算成实际地址必须用 `bias + vaddr`，而不是 `base + vaddr`——
+    /// 后者会整体偏出 min_va（实测 DT_STRTAB 得 0x101400318 而正确值 0x101000318）。
+    bias: u64,
+    /// 该对象的入口点（`e_entry` 换算成实际地址）。无 `e_entry` 时为 0。
+    entry: u64,
     /// 整段映射的字节数（与 `mmap` 请求的 span 成对）。
     ///
     /// 必须在装载时记下：span 由 ELF 程序头算出，`dlclose` 时镜像早已不在手里，
@@ -261,6 +270,7 @@ impl Object {
 // ---------- 装载 ----------
 
 fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
+    println!("[rtld-DIAG] load_object: {} ({} bytes)", path, image.len());
     let h = parse_header(image)?;
     if h.e_machine != 62 {
         return Err("不是 x86-64".to_string());
@@ -353,12 +363,18 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
         .find(|p| p.p_type == 2)
         .map(|p| base + (p.p_vaddr - min_va));
     let dyn_ = match dyn_va {
-        Some(v) => read_dynamic(v, base),
+        Some(v) => read_dynamic(v, base, min_va),
         None => Vec::new(),
     };
+    println!("[rtld-DIAG] {} dyn entries for {}", dyn_.len(), path);
     Ok(Object {
         path: path.to_string(),
         base,
+        bias: base.wrapping_sub(min_va),
+        entry: {
+            let e = rd_u64(image, 24);
+            if e == 0 { 0 } else { base.wrapping_add(e.wrapping_sub(min_va)) }
+        },
         map_len: span,
         dyn_,
         has_tls: phdrs.iter().any(|p| p.p_type == 7),
@@ -471,7 +487,7 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
         let r_sym = (r_info >> 32) as usize;
         match r_type {
             R_X86_64_RELATIVE => {
-                unsafe { *((obj.base + r_offset) as *mut u64) = obj.base.wrapping_add(r_addend) };
+                unsafe { *((obj.bias + r_offset) as *mut u64) = obj.bias.wrapping_add(r_addend) };
                 n += 1;
             }
             // 绝对地址：S + A（符号地址 + 加数）。
@@ -482,7 +498,7 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
                 let Some(addr) = resolve(objs, &name) else {
                     return Err(alloc::format!("未定义符号 {}", name));
                 };
-                unsafe { *((obj.base + r_offset) as *mut u64) = addr.wrapping_add(r_addend) };
+                unsafe { *((obj.bias + r_offset) as *mut u64) = addr.wrapping_add(r_addend) };
                 n += 1;
             }
             // 拷贝重定位：把定义方那份数据拷进本对象的 .bss 槽（大小取 st_size）。
@@ -499,7 +515,7 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             addr as *const u8,
-                            (obj.base + r_offset) as *mut u8,
+                            (obj.bias + r_offset) as *mut u8,
                             st_size as usize,
                         )
                     };
@@ -509,9 +525,9 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
             // 间接相对：调用 (base + A) 处的解析函数，把返回值写回。
             // 用于 ifunc（同一符号按运行时条件选实现）。
             R_X86_64_IRELATIVE => {
-                let f: extern "C" fn() -> u64 = unsafe { core::mem::transmute(obj.base + r_addend) };
+                let f: extern "C" fn() -> u64 = unsafe { core::mem::transmute(obj.bias + r_addend) };
                 let v = f();
-                unsafe { *((obj.base + r_offset) as *mut u64) = v };
+                unsafe { *((obj.bias + r_offset) as *mut u64) = v };
                 n += 1;
             }
             R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT => {
@@ -522,7 +538,7 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
                 let Some(addr) = resolve(objs, &name) else {
                     return Err(alloc::format!("未定义符号 {}", name));
                 };
-                unsafe { *((obj.base + r_offset) as *mut u64) = addr };
+                unsafe { *((obj.bias + r_offset) as *mut u64) = addr };
                 n += 1;
             }
             other => {
@@ -909,15 +925,19 @@ fn main() {
             return;
         }
     }
-    // 验收路径：调用主对象导出的 check()。
-    let Some(addr) = resolve(&objs, "check") else {
-        println!("[rtld] 未找到符号 check");
+    // **转移到程序入口执行**（这才是「装载并运行」的完整语义）。
+    //
+    // 此前这里只会调用导出的 `check()`——那是我们自己的验收程序专用的；
+    // 通用程序没有这个符号，于是「装载成功却什么也不做」。改为跳 `e_entry`。
+    let entry = objs[0].entry;
+    if entry == 0 {
+        println!("[rtld] 主对象没有入口点（e_entry=0），不执行");
         return;
-    };
-    println!("[rtld] 调用 check @ 0x{:x}", addr);
-    let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(addr) };
+    }
+    println!("[rtld] 转移到入口 @ 0x{:x}", entry);
+    let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(entry) };
     let r = f();
-    println!("[rtld] check() 返回 {}", r);
+    println!("[rtld] 程序返回 {}", r);
     println!(
         "[rtld] 判定: {}",
         if r == 1 {
