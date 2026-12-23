@@ -980,8 +980,11 @@ fn main() {
         core::arch::asm!(
             "mov rsp, {sp}",
             "xor rbp, rbp",
-            "call {f}",
-            "ud2",
+            // **必须 jmp 而不是 call**（2026-12-23 实测）：`_start` 按 System V 约定从 `[rsp]`
+            // 读 `argc`，而 `call` 会先压入返回地址 ⇒ `[rsp]` 变成返回地址（实测 0x101000036），
+            // `argc` 成为天文数字，`envp = argv + argc + 1` 立刻变野指针。
+            // `_start` 以 `exit` 收尾、从不返回，故 `jmp` 语义正确。
+            "jmp {f}",
             sp = in(reg) sp,
             f = in(reg) entry,
             options(noreturn)
