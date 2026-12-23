@@ -25,6 +25,7 @@ extern crate alloc;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 use boruix_std::{args_posix, println};
 
 const PAGE: u64 = 4096;
@@ -759,6 +760,9 @@ fn load_closure(main_path: &str) -> Result<Vec<Object>, String> {
 /// `st_shndx == 0` 表示**未定义**（引用），不算定义——这一条是正确性的关键：
 /// 若不排除，引用方自己的 UND 符号会先被命中，拿到的是 0 或错值。
 fn resolve(objs: &[Object], name: &str) -> Option<u64> {
+    // 符号解析**读**对象表：并发 dlopen 正在追加对象时必须串行。锁按持有线程可重入，
+    // 所以 `dlopen` 内部（已持锁）调到这里不会自死锁。
+    let _g = TableGuard::new();
     // **内置表优先**：`dlopen`/`dlsym`/`dlerror` 由 rtld 自己提供（3P5-3）。
     if let Some(a) = builtin_symbol(name) {
         return Some(a);
@@ -1084,6 +1088,98 @@ fn relocate_all(objs: &[Object]) -> Result<usize, String> {
 // 由 **rtld 自己**提供（不是 libc）：这些调用需要 rtld 的装载器状态（已装载对象表）。
 // 被装载程序里的 `UND dlopen` 经 `resolve` 的**内置表**解析到这里。
 
+// ---------- 对象表的并发保护 ----------
+//
+// ## 并发假设（如实声明，2026-12-24）
+//
+// rtld 的装载状态（`OBJECTS` 等）是**进程级共享**的可变状态，而 rtld 的代码是跑在
+// **被装载程序的线程**里的——所以「rtld 单线程」这个前提只在程序不派生线程时成立。
+// 一旦程序有多个线程同时调 `dlopen`/`dlclose`/`dlsym`，旧实现就是**裸 static mut 无保护**
+// 的并发写：轻则符号表错乱，重则 `Vec` 重分配时读到已释放的堆块。
+//
+// 现在的规则：
+//
+// | API | 可并发？ | 说明 |
+// |---|---|---|
+// | `dlopen` / `dlclose` / `dlsym` | **是** | 由表锁串行化 |
+// | `dlerror` | 是（但语义是进程级）| 返回指向**共享**缓冲的指针，POSIX 本就是「最近一次错误」 |
+//
+// 两个实现要点：
+//
+// 1. **按持有线程可重入**：`dlopen` 内部要解析符号，解析要读表（同一线程）——普通互斥锁
+//    在这里必然自死锁。故锁记住持有者 tid，同一线程重入只加深计数。
+// 2. **自旋 + 让出 CPU**：临界区可能很长（`dlopen` 要读文件、mmap、重定位），所以等待方
+//    `yield_now`，不纯忙等把别的线程饿死。
+struct TableLock {
+    /// 持有者 tid（`| 1`：0 表示空闲，故最低位恒为 1）。
+    owner: AtomicU64,
+    /// 重入深度。
+    depth: AtomicU32,
+}
+
+impl TableLock {
+    const fn new() -> Self {
+        Self {
+            owner: AtomicU64::new(0),
+            depth: AtomicU32::new(0),
+        }
+    }
+
+    fn me() -> u64 {
+        // tid 为 0 只可能出现在内核上下文；用户态线程 tid 从 1 起。
+        boruix_std::libsys::gettid().unwrap_or(0) | 1
+    }
+
+    fn lock(&self) {
+        use core::sync::atomic::Ordering;
+        let me = Self::me();
+        if self.owner.load(Ordering::Acquire) == me {
+            self.depth.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        loop {
+            if self
+                .owner
+                .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.depth.store(1, Ordering::Relaxed);
+                return;
+            }
+            // 让出 CPU：临界区里有文件 I/O 与 mmap，纯忙等会把持有者饿到超时片尾。
+            let _ = boruix_std::libsys::yield_now();
+        }
+    }
+
+    fn unlock(&self) {
+        use core::sync::atomic::Ordering;
+        let me = Self::me();
+        if self.owner.load(Ordering::Relaxed) != me {
+            return; // 非持有者调用：不该发生，但绝不让它破坏计数
+        }
+        if self.depth.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.owner.store(0, Ordering::Release);
+        }
+    }
+}
+
+static TABLE_LOCK: TableLock = TableLock::new();
+
+/// RAII 守卫（离开作用域自动解锁，含所有提前 `return` 的失败路径）。
+struct TableGuard;
+
+impl TableGuard {
+    fn new() -> Self {
+        TABLE_LOCK.lock();
+        Self
+    }
+}
+
+impl Drop for TableGuard {
+    fn drop(&mut self) {
+        TABLE_LOCK.unlock();
+    }
+}
 /// 已装载对象表。
 ///
 /// **前提（如实声明）**：rtld 目前单线程运行，故不加锁。若将来 rtld 引入并发装载，
@@ -1284,6 +1380,10 @@ pub extern "C" fn dlopen(path: *const u8, flags: i32) -> *mut u8 {
         set_err("dlopen: path 为 NULL");
         return core::ptr::null_mut();
     }
+    // 整个装载（查表 → 读文件 → mmap → 入表 → 重定位 → TLS）都在锁内：
+    // 中途让另一个线程看到「已入表但还没重定位」的对象，它就会解析到错的地址。
+    // 锁可重入，所以内部的 `resolve` 再取一次是安全的。
+    let _g = TableGuard::new();
     let p = unsafe { read_cstr(path as u64) };
     // 未知旗标**如实拒绝**（S09：静默忽略等于给出错误的成功）。已知集合见上方常量；
     // RTLD_LAZY 与 RTLD_NOW 在本实现里无区别（一律立即解析全部重定位——如实声明）。
@@ -1374,6 +1474,7 @@ pub extern "C" fn dlopen(path: *const u8, flags: i32) -> *mut u8 {
 /// `dlsym(handle, name)`：在指定句柄对应的对象里查符号（找不到返回 NULL）。
 #[unsafe(no_mangle)]
 pub extern "C" fn dlsym(handle: *mut u8, name: *const u8) -> *mut u8 {
+    let _g = TableGuard::new();
     let h = handle as u64;
     if h == 0 || name.is_null() {
         set_err("dlsym: 句柄或名字非法");
@@ -1461,6 +1562,7 @@ fn dependent_on(objs: &[Object], idx: usize) -> Option<String> {
 /// 返回值：0 = 成功；-1 = 句柄非法/未知/仍有依赖者/munmap 失败（同时置 dlerror）。
 #[unsafe(no_mangle)]
 pub extern "C" fn dlclose(handle: *mut u8) -> i32 {
+    let _g = TableGuard::new();
     let h = handle as u64;
     if h == 0 {
         set_err("dlclose: 句柄非法");
