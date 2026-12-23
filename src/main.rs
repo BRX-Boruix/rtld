@@ -1122,6 +1122,144 @@ fn next_handle() -> u64 {
     }
 }
 
+/// 该对象声明的 `DT_NEEDED`（裸库名）。
+fn collect_needed(o: &Object) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(strtab) = dyn_get(&o.dyn_, DT_STRTAB) else {
+        return out;
+    };
+    for (t, v) in &o.dyn_ {
+        if *t == DT_NEEDED {
+            out.push(unsafe { read_cstr(strtab + *v) });
+        }
+    }
+    out
+}
+
+/// 路径所在目录（无 `/` 时按当前目录）。依赖库按**依赖者所在目录**继续找。
+fn parent_dir(path: &str) -> String {
+    match path.rfind('/') {
+        Some(i) => path[..i].to_string(),
+        None => ".".to_string(),
+    }
+}
+
+/// 把下标 `from` 之后新加的对象全部摘除并归还映射（**失败路径专用**）。
+fn unload_added_from(from: usize) {
+    let objs = unsafe { &mut *core::ptr::addr_of_mut!(OBJECTS) };
+    while objs.len() > from {
+        if let Some(o) = objs.pop() {
+            let _ = boruix_std::libsys::munmap(o.base, o.map_len);
+        }
+    }
+}
+
+/// 把一个运行期新装的对象装进 TLS 预留余量（`TP` 不变，主线程立刻可访问）。
+fn install_runtime_tls(o: &Object) -> Result<(), String> {
+    let tp = match runtime_tls_area(o.tls_off) {
+        Some(t) => t,
+        None => return Err("建立 TLS 区失败（mmap 或 set_fs_base）".to_string()),
+    };
+    let max = unsafe { TLS_MAX };
+    if o.tls_off == 0 || o.tls_off > max {
+        return Err(alloc::format!(
+            "需要 {} 字节，超出启动期预留的 {} 字节（TLS_SURPLUS={}）",
+            o.tls_off, max, TLS_SURPLUS
+        ));
+    }
+    let dst = tp - o.tls_off;
+    if o.tls_filesz > 0 {
+        unsafe {
+            core::ptr::copy_nonoverlapping(o.tls_init as *const u8, dst as *mut u8, o.tls_filesz as usize)
+        };
+    }
+    if o.tls_size > o.tls_filesz {
+        unsafe {
+            core::ptr::write_bytes(
+                (dst + o.tls_filesz) as *mut u8,
+                0,
+                (o.tls_size - o.tls_filesz) as usize,
+            )
+        };
+    }
+    push_tls_desc(o.tls_off, o.tls_size, o.tls_filesz, o.tls_init);
+    unsafe { TLS_TOTAL = o.tls_off };
+    println!(
+        "[rtld] dlopen: {} 的 TLS 已装入余量（tls_off=0x{:x}，TP=0x{:x} 不变）",
+        o.path, o.tls_off, tp
+    );
+    Ok(())
+}
+
+/// 装载 `root_path` 及其 `DT_NEEDED` 闭包（BFS，按路径尾段去重），返回 root 的句柄。
+///
+/// 引用计数按**依赖边**记账：
+///   - 已在表里的对象**复用**，`refs += 1`（启动期对象 `refs = -1`，代表永不卸载，不碰）；
+///   - 新装的对象 `refs` 从 1 起（这一条依赖边持有一次）；
+///   - 任何一步失败就整体回滚（新装的全部摘除并归还映射）。
+fn load_runtime_closure(root_path: &str) -> Result<u64, String> {
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(OBJECTS) };
+    let before = table.len();
+    let root_idx = match table.iter().position(|o| o.path == root_path) {
+        Some(i) => {
+            if table[i].refs >= 0 {
+                table[i].refs += 1;
+            }
+            i
+        }
+        None => {
+            let mut o = match load_path(root_path) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            o.refs = 1;
+            o.nodelete = false;
+            o.handle = next_handle();
+            table.push(o);
+            table.len() - 1
+        }
+    };
+    let mut queue: Vec<usize> = Vec::new();
+    queue.push(root_idx);
+    let mut qi = 0usize;
+    while qi < queue.len() {
+        let i = queue[qi];
+        qi += 1;
+        let dir = parent_dir(&table[i].path);
+        let needed = collect_needed(&table[i]);
+        for name in needed {
+            if let Some(j) = table.iter().position(|o| o.path.ends_with(&name)) {
+                if j != i && table[j].refs >= 0 {
+                    table[j].refs += 1;
+                }
+                continue;
+            }
+            let Some(full) = find_library(&name, &dir) else {
+                let msg = alloc::format!(
+                    "找不到依赖库 {}（已查找：{}/{}、/libraries/{}）",
+                    name, dir, name, name
+                );
+                unload_added_from(before);
+                return Err(msg);
+            };
+            println!("[rtld] dlopen: 装载依赖 {} -> {}", name, full);
+            let mut d = match load_path(&full) {
+                Ok(v) => v,
+                Err(e) => {
+                    unload_added_from(before);
+                    return Err(e);
+                }
+            };
+            d.refs = 1;
+            d.nodelete = false;
+            d.handle = next_handle();
+            table.push(d);
+            let j = table.len() - 1;
+            queue.push(j);
+        }
+    }
+    Ok(table[root_idx].handle)
+}
 /// `dlopen(path, flags)`：运行期装载一个共享库，返回**不透明句柄**（失败返回 NULL）。
 ///
 /// **支持**：`RTLD_LAZY`/`RTLD_NOW`/`RTLD_GLOBAL`/`RTLD_LOCAL` 的语义（本实现一律**立即**
@@ -1162,7 +1300,10 @@ pub extern "C" fn dlopen(path: *const u8, flags: i32) -> *mut u8 {
     {
         let objs = unsafe { &mut *core::ptr::addr_of_mut!(OBJECTS) };
         if let Some(o) = objs.iter_mut().find(|o| o.path == p) {
-            if o.refs >= 0 {
+            // **`RTLD_NOLOAD` 只是探询，不改引用计数**：否则「查一下在不在」每查一次就多
+            // 锁一次引用，`dlclose` 永远到不了 0（实测：自己的验收程序连查三次就把对象
+            // 永久钉住了）。
+            if !noload && o.refs >= 0 {
                 o.refs += 1;
             }
             let h = o.handle;
@@ -1174,68 +1315,46 @@ pub extern "C" fn dlopen(path: *const u8, flags: i32) -> *mut u8 {
         set_err(&alloc::format!("dlopen: {} 未装载（RTLD_NOLOAD 不装载）", p));
         return core::ptr::null_mut();
     }
-    let mut o = match load_path(&p) {
-        Ok(o) => o,
+    // **装 root 及其 `DT_NEEDED` 闭包**（2026-12-24）。
+    //
+    // 此前只装 root：插件自己依赖别的库时，会在**急切符号解析**阶段以「未定义符号」
+    // 失败——错误指不到「你少 dlopen 了一个依赖」，开发者只能靠猜。现在依赖自动装载，
+    // 并按「依赖边」记账（每一条 DT_NEEDED 给被依赖方 +1）。
+    let before = unsafe { (&*core::ptr::addr_of!(OBJECTS)).len() };
+    let handle = match load_runtime_closure(&p) {
+        Ok(h) => h,
         Err(e) => {
-            set_err(&alloc::format!("dlopen: 装载 {} 失败: {}", p, e));
+            set_err(&alloc::format!("dlopen: {}", e));
             return core::ptr::null_mut();
         }
     };
-    if o.has_tls {
-        // **运行期装载带 TLS 的 .so**（2026-12-23）：从启动期预留的余量里领一块，
-        // `tls_off` 变大、TP 不变 ⇒ 已有模块的偏移一个都不用动，主线程立刻可访问。
-        let tp = match runtime_tls_area(o.tls_off) {
-            Some(t) => t,
-            None => {
-                let _ = boruix_std::libsys::munmap(o.base, o.map_len);
-                set_err("dlopen: 该 .so 带 PT_TLS，但建立 TLS 区失败（mmap 或 set_fs_base）");
-                return core::ptr::null_mut();
+    if (flags & RTLD_NODELETE) != 0 {
+        let objs = unsafe { &mut *core::ptr::addr_of_mut!(OBJECTS) };
+        if let Some(i) = objs.iter().position(|o| o.handle == handle) {
+            objs[i].nodelete = true;
+        }
+    }
+    // 新装进来的对象里，带 `PT_TLS` 的逐个装进启动期预留的余量。
+    {
+        let mut tls_err: Option<String> = None;
+        {
+            let objs = unsafe { &*core::ptr::addr_of!(OBJECTS) };
+            for i in before..objs.len() {
+                if !objs[i].has_tls {
+                    continue;
+                }
+                if let Err(e) = install_runtime_tls(&objs[i]) {
+                    tls_err = Some(alloc::format!("dlopen: {} 的 TLS 装不进余量: {}", objs[i].path, e));
+                    break;
+                }
             }
-        };
-        let max = unsafe { TLS_MAX };
-        if o.tls_off == 0 || o.tls_off > max {
-            // 拒绝就要把已经建立的映射还回去，否则每次拒绝都泄漏一段地址空间，
-            // 而调用方只看到 NULL，无从发现（S18）。
-            let _ = boruix_std::libsys::munmap(o.base, o.map_len);
-            let msg = alloc::format!(
-                "dlopen: {} 的 TLS 需要 {} 字节，超出启动期预留的 {} 字节（TLS_SURPLUS={}）",
-                p, o.tls_off, max, TLS_SURPLUS
-            );
-            set_err(&msg);
+        }
+        if let Some(m) = tls_err {
+            unload_added_from(before);
+            set_err(&m);
             return core::ptr::null_mut();
         }
-        let dst = tp - o.tls_off;
-        if o.tls_filesz > 0 {
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    o.tls_init as *const u8,
-                    dst as *mut u8,
-                    o.tls_filesz as usize,
-                )
-            };
-        }
-        if o.tls_size > o.tls_filesz {
-            unsafe {
-                core::ptr::write_bytes(
-                    (dst + o.tls_filesz) as *mut u8,
-                    0,
-                    (o.tls_size - o.tls_filesz) as usize,
-                )
-            };
-        }
-        push_tls_desc(o.tls_off, o.tls_size, o.tls_filesz, o.tls_init);
-        unsafe { TLS_TOTAL = o.tls_off };
-        println!(
-            "[rtld] dlopen: {} 的 TLS 已装入余量（tls_off=0x{:x}，TP=0x{:x} 不变）",
-            p, o.tls_off, tp
-        );
     }
-    o.refs = 1;
-    o.nodelete = (flags & RTLD_NODELETE) != 0;
-    o.handle = next_handle();
-    let handle = o.handle;
-    // 经裸指针访问 static mut：Rust 2024 禁止直接对 static mut 取引用（static_mut_refs）。
-    unsafe { (*core::ptr::addr_of_mut!(OBJECTS)).push(o) };
     // 新对象的符号解析在**加入全局表之后**做：这样它能看见全局作用域，也能被看见。
     // （对已装载对象重复解析是**幂等**的：RELATIVE/GLOB_DAT/JUMP_SLOT 都写入同一值。）
     let objs = unsafe { &*core::ptr::addr_of!(OBJECTS) };
@@ -1244,13 +1363,7 @@ pub extern "C" fn dlopen(path: *const u8, flags: i32) -> *mut u8 {
         // 失败即回滚：对象已入表且映射已建立。若只返回 NULL 而不清理，就会留下
         // 一个「表里有、句柄无人知」的对象——地址空间泄漏，且后续对同一路径的
         // dlopen 会**命中它并返回一个从未成功装载过的句柄**。
-        let objs = unsafe { &mut *core::ptr::addr_of_mut!(OBJECTS) };
-        if let Some(i) = objs.iter().position(|o| o.handle == handle) {
-            let base = objs[i].base;
-            let len = objs[i].map_len;
-            objs.remove(i);
-            let _ = boruix_std::libsys::munmap(base, len);
-        }
+        unload_added_from(before);
         set_err(&alloc::format!("dlopen: {} 重定位失败: {}", p, e));
         return core::ptr::null_mut();
     }
@@ -1353,50 +1466,74 @@ pub extern "C" fn dlclose(handle: *mut u8) -> i32 {
         set_err("dlclose: 句柄非法");
         return -1;
     }
-    let objs = unsafe { &mut *core::ptr::addr_of_mut!(OBJECTS) };
-    let Some(idx) = objs.iter().position(|o| o.handle == h) else {
-        set_err("dlclose: 未知句柄");
-        return -1;
+    match dlclose_one(h) {
+        Ok(()) => {
+            unsafe { LAST_ERR = None };
+            0
+        }
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+/// 递减一个对象的引用计数；归零且未置 `RTLD_NODELETE` 时卸载它，并**递归**递减它声明的
+/// 依赖（每一条 `DT_NEEDED` 边各持一次引用）。
+///
+/// **顺序不可颠倒**：先摘自己、再处理依赖。这样依赖侧的「仍有依赖者」检查看到的是
+/// 「我已经不在了」之后的世界；反过来会把每条依赖都误判成仍被依赖。
+fn dlclose_one(h: u64) -> Result<(), String> {
+    // 依赖句柄先记下来：摘除对象会让下标整体前移，而**句柄是稳定的**。
+    let dep_handles: Vec<u64> = {
+        let objs = unsafe { &mut *core::ptr::addr_of_mut!(OBJECTS) };
+        let Some(idx) = objs.iter().position(|o| o.handle == h) else {
+            return Err("dlclose: 未知句柄".to_string());
+        };
+        if objs[idx].refs < 0 {
+            return Ok(()); // 启动期对象：合法空操作
+        }
+        objs[idx].refs -= 1;
+        if objs[idx].refs > 0 || objs[idx].nodelete {
+            return Ok(());
+        }
+        if let Some(dep) = dependent_on(objs, idx) {
+            objs[idx].refs = 1;
+            return Err(alloc::format!(
+                "dlclose: {} 仍被 {} 依赖（须先卸载依赖者）",
+                objs[idx].path, dep
+            ));
+        }
+        let mut deps: Vec<u64> = Vec::new();
+        for name in collect_needed(&objs[idx]) {
+            if let Some(j) = objs.iter().position(|o| o.path.ends_with(&name)) {
+                if j != idx && objs[j].refs > 0 {
+                    deps.push(objs[j].handle);
+                }
+            }
+        }
+        let base = objs[idx].base;
+        let len = objs[idx].map_len;
+        let path = objs[idx].path.clone();
+        if let Err(e) = boruix_std::libsys::munmap(base, len) {
+            objs[idx].refs = 1;
+            return Err(alloc::format!(
+                "dlclose: munmap(0x{:x}, {}) 失败: {:?}（对象仍留在表内）",
+                base, len, e
+            ));
+        }
+        objs.remove(idx);
+        // **留证**：判据不是「没崩」，而是「反复装载仍落到同一个基址」。
+        println!("[rtld] dlclose: 已归还映射 0x{:x}+0x{:x}（{}）", base, len, path);
+        deps
     };
-    if objs[idx].refs < 0 {
-        // 启动期对象：合法空操作。
-        unsafe { LAST_ERR = None };
-        return 0;
+    for dh in dep_handles {
+        if let Err(e) = dlclose_one(dh) {
+            // 依赖卸不掉不该让「父对象已卸载」这件事回滚（它已经没了），如实记录。
+            println!("[rtld] dlclose: 依赖卸载未完成（{}）", e);
+        }
     }
-    objs[idx].refs -= 1;
-    if objs[idx].refs > 0 || objs[idx].nodelete {
-        unsafe { LAST_ERR = None };
-        return 0;
-    }
-    if let Some(dep) = dependent_on(objs, idx) {
-        objs[idx].refs = 1;
-        let msg = alloc::format!(
-            "dlclose: {} 仍被 {} 依赖（须先卸载依赖者）",
-            objs[idx].path,
-            dep
-        );
-        set_err(&msg);
-        return -1;
-    }
-    let base = objs[idx].base;
-    let len = objs[idx].map_len;
-    if let Err(e) = boruix_std::libsys::munmap(base, len) {
-        objs[idx].refs = 1;
-        let msg = alloc::format!(
-            "dlclose: munmap(0x{:x}, {}) 失败: {:?}（对象仍留在表内）",
-            base,
-            len,
-            e
-        );
-        set_err(&msg);
-        return -1;
-    }
-    objs.remove(idx);
-    // **留证**：把归还的区间打出来。判据不是「没崩」，而是「反复装载仍落到同一个基址」
-    // ——若没真正 munmap，内核只能一直往上给新地址。
-    println!("[rtld] dlclose: 已归还映射 0x{:x}+0x{:x}（对象摘除）", base, len);
-    unsafe { LAST_ERR = None };
-    0
+    Ok(())
 }
 
 /// `dlerror()`：取最近一次错误描述（无错误返回 NULL）。
