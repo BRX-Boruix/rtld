@@ -366,6 +366,35 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
             unsafe { core::ptr::write_bytes((seg_va + p.p_filesz) as *mut u8, 0, bss) };
         }
     }
+    // **拷贝自检**（2026-12-23）：逐段把「刚写进内存的字节」与「从文件读到的映像字节」
+    // 比一遍，只报第一处不一致。有了它，「崩溃地址上的代码跟文件对不上」这类怀疑
+    // 就有唯一答案：内存 != 映像 ⇒ 装载/写盘链路的问题；内存 == 映像 ⇒ 执行流跑飞。
+    // 之前为此绕了很久纯反汇编推理，而这条自检一行就能定性。
+    for &idx in order.iter() {
+        let p = loads[idx];
+        let n = p.p_filesz as usize;
+        if n == 0 {
+            continue;
+        }
+        let seg_va = base + (p.p_vaddr - min_va);
+        let src = unsafe { core::slice::from_raw_parts(image.as_ptr().add(p.p_offset as usize), n) };
+        let dst = unsafe { core::slice::from_raw_parts(seg_va as *const u8, n) };
+        let mut bad = usize::MAX;
+        for k in 0..n {
+            if src[k] != dst[k] {
+                bad = k;
+                break;
+            }
+        }
+        if bad == usize::MAX {
+            println!("[rtld-DIAG] 自检段 vaddr=0x{:x} filesz=0x{:x} 与映像一致", p.p_vaddr, p.p_filesz);
+        } else {
+            println!(
+                "[rtld-DIAG] 自检段 vaddr=0x{:x} filesz=0x{:x} **不一致** @+0x{:x}: file=0x{:02x} mem=0x{:02x}",
+                p.p_vaddr, p.p_filesz, bad, src[bad], dst[bad]
+            );
+        }
+    }
     // 按页合并权限后分段收紧。
     const PG: u64 = 4096;
     let npages = (span / PG) as usize;
@@ -688,13 +717,30 @@ fn setup_tls(objs: &[Object]) -> Result<(), String> {
     if total == 0 {
         return Ok(()); // 没有模块用 TLS
     }
+    // TCB 在 TP **之上**，各模块的块在 TP **之下**（SysV x86-64 约定）。
     const SLACK: u64 = 64;
     let area = align_up_to(total + SLACK, 4096);
     let base = match boruix_std::libsys::mmap_prot(area, 3) {
         Ok(a) => a,
         Err(e) => return Err(alloc::format!("TLS 区分配({}) 失败: {:?}", area, e)),
     };
-    let tp = base + total + SLACK;
+    let tp = base + total;
+    // **TCB 自指针（不可省）**：x86-64 的 TCB 头 3 个 8 字节是 [0]=自身指针、[8]=DTV、
+    // [16]=自身指针（自指段）。编译器为 initial-exec 生成的是「取线程指针再加减偏移」：
+    //
+    //     movq sym@GOTTPOFF(%rip), %rcx   # rcx = TPOFF（负数）
+    //     movq %fs:0x0, %rax              # rax = *(TP)  —— **读的是内存，不是 MSR**
+    //     addq %rcx, %rax                 # rax = TP + TPOFF
+    //     movl (%rax), %eax
+    //
+    // 所以 `*(TP)` 必须是 **TP 自己**。不写它，`*(TP)` 读到的就是 0，rax 变成 0+TPOFF
+    // = 负地址，`movl (%rax),%eax` 直接 #PF —— 实测 `fault_addr=0xffff...fff0`（即 -16）、
+    // `err=0x4`，看着像「TLS 块没建」，其实是 TCB 头没写。
+    unsafe {
+        core::ptr::write_volatile(tp as *mut u64, tp);
+        core::ptr::write_volatile((tp + 8) as *mut u64, 0);
+        core::ptr::write_volatile((tp + 16) as *mut u64, tp);
+    }
     for o in objs {
         if o.tls_off == 0 {
             continue;
