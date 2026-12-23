@@ -822,13 +822,22 @@ fn setup_tls(objs: &[Object]) -> Result<(), String> {
         return Ok(()); // 没有模块用 TLS
     }
     // TCB 在 TP **之上**，各模块的块在 TP **之下**（SysV x86-64 约定）。
+    //
+    // TP 之下再往低地址留 `TLS_SURPLUS`：运行期 `dlopen` 一个带 `PT_TLS` 的 `.so` 时，
+    // 它的块从这块余量里往下领（`tls_off` 变大），**已有模块的偏移不变** —— 这是
+    // initial-exec 下唯一能安全扩容的做法（偏移写死在 GOT 里，一改就全废）。
     const SLACK: u64 = 64;
-    let area = align_up_to(total + SLACK, 4096);
+    let max = align_up_to(total + TLS_SURPLUS, 64);
+    let area = align_up_to(max + SLACK, 4096);
     let base = match boruix_std::libsys::mmap_prot(area, 3) {
         Ok(a) => a,
         Err(e) => return Err(alloc::format!("TLS 区分配({}) 失败: {:?}", area, e)),
     };
-    let tp = base + total;
+    let tp = base + max;
+    unsafe {
+        TLS_MAX = max;
+        TLS_TP = tp;
+    }
     // **TCB 自指针（不可省）**：x86-64 的 TCB 头 3 个 8 字节是 [0]=自身指针、[8]=DTV、
     // [16]=自身指针（自指段）。编译器为 initial-exec 生成的是「取线程指针再加减偏移」：
     //
@@ -878,21 +887,12 @@ fn setup_tls(objs: &[Object]) -> Result<(), String> {
     //
     // 为什么用「查找目标对象 + 写内存」而不是共享数据符号：数据符号要靠符号插入生效，
     // 而 -shared 下取址是否真的走 GOT 是编译器/链接器的自由。显式写入没有隐含假设。
-    unsafe {
-        let mut n = 0usize;
-        for o in objs {
-            if o.tls_off == 0 || n >= TLS_DESC_MAX {
-                continue;
-            }
-            TLS_DESC[n * 4] = o.tls_off;
-            TLS_DESC[n * 4 + 1] = o.tls_size;
-            TLS_DESC[n * 4 + 2] = o.tls_filesz;
-            TLS_DESC[n * 4 + 3] = o.tls_init;
-            n += 1;
+    for o in objs {
+        if o.tls_off != 0 {
+            push_tls_desc(o.tls_off, o.tls_size, o.tls_filesz, o.tls_init);
         }
-        TLS_DESC_N = n as u64;
-        TLS_TOTAL = total;
     }
+    unsafe { TLS_TOTAL = total }
     let desc_n = unsafe { TLS_DESC_N };
     match find_defined(objs, "__boruix_tls_ops") {
         Some(a) => unsafe {
@@ -974,8 +974,14 @@ fn next_handle() -> u64 {
 /// 自己先 `dlopen`（`load_closure` 只用于启动期闭包）。因此 `dlclose` 的「仍有依赖者
 /// 则拒绝卸载」判定，依据的是调用方**实际装载过**的那些对象所声明的 `DT_NEEDED`。
 ///
-/// **带 `PT_TLS` 的 `.so` 如实拒绝**（ADR-053 D4）：initial-exec 的偏移必须在进程启动时
-/// 确定，运行期追加会改变已有模块的偏移，已装载模块的 GOT 槽会全部失效。
+/// **带 `PT_TLS` 的 `.so` 现在可以装载**（2026-12-23）：启动期在 TP 之下预留了
+/// `TLS_SURPLUS`，运行期从余量里往下领一块——`tls_off` 变大、**TP 不变**，所以
+/// 已有模块那些「写死在 GOT 里的偏移」一个都不受影响，主线程立刻可访问新变量。
+///
+/// **边界（如实）**：①余量是固定预算，用完就报错并回滚；②在 `dlopen` **之前**就已存在的
+/// 派生线程看不到新模块的初始值（它们的块里那一区是 0）——不崩，但也不对；
+/// ③initial-exec 的块偏移要求 `tls_off` 是模块对齐的倍数，本实现只按
+/// `max(p_align, 16)` 累积，对齐要求 > 16 的模块未验证。
 #[unsafe(no_mangle)]
 pub extern "C" fn dlopen(path: *const u8, flags: i32) -> *mut u8 {
     if path.is_null() {
@@ -1025,11 +1031,53 @@ pub extern "C" fn dlopen(path: *const u8, flags: i32) -> *mut u8 {
         }
     };
     if o.has_tls {
-        // load_object 已经 mmap 过了。拒绝装载就必须把这段映射还回去——否则
-        // 每次拒绝都泄漏一段地址空间，且调用方只看到 NULL，无从发现（S18）。
-        let _ = boruix_std::libsys::munmap(o.base, o.map_len);
-        set_err("dlopen: 该 .so 带 PT_TLS，运行期装载不支持（ADR-053 D4）");
-        return core::ptr::null_mut();
+        // **运行期装载带 TLS 的 .so**（2026-12-23）：从启动期预留的余量里领一块，
+        // `tls_off` 变大、TP 不变 ⇒ 已有模块的偏移一个都不用动，主线程立刻可访问。
+        let tp = match runtime_tls_area(o.tls_off) {
+            Some(t) => t,
+            None => {
+                let _ = boruix_std::libsys::munmap(o.base, o.map_len);
+                set_err("dlopen: 该 .so 带 PT_TLS，但建立 TLS 区失败（mmap 或 set_fs_base）");
+                return core::ptr::null_mut();
+            }
+        };
+        let max = unsafe { TLS_MAX };
+        if o.tls_off == 0 || o.tls_off > max {
+            // 拒绝就要把已经建立的映射还回去，否则每次拒绝都泄漏一段地址空间，
+            // 而调用方只看到 NULL，无从发现（S18）。
+            let _ = boruix_std::libsys::munmap(o.base, o.map_len);
+            let msg = alloc::format!(
+                "dlopen: {} 的 TLS 需要 {} 字节，超出启动期预留的 {} 字节（TLS_SURPLUS={}）",
+                p, o.tls_off, max, TLS_SURPLUS
+            );
+            set_err(&msg);
+            return core::ptr::null_mut();
+        }
+        let dst = tp - o.tls_off;
+        if o.tls_filesz > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    o.tls_init as *const u8,
+                    dst as *mut u8,
+                    o.tls_filesz as usize,
+                )
+            };
+        }
+        if o.tls_size > o.tls_filesz {
+            unsafe {
+                core::ptr::write_bytes(
+                    (dst + o.tls_filesz) as *mut u8,
+                    0,
+                    (o.tls_size - o.tls_filesz) as usize,
+                )
+            };
+        }
+        push_tls_desc(o.tls_off, o.tls_size, o.tls_filesz, o.tls_init);
+        unsafe { TLS_TOTAL = o.tls_off };
+        println!(
+            "[rtld] dlopen: {} 的 TLS 已装入余量（tls_off=0x{:x}，TP=0x{:x} 不变）",
+            p, o.tls_off, tp
+        );
     }
     o.refs = 1;
     o.nodelete = (flags & RTLD_NODELETE) != 0;
@@ -1193,6 +1241,9 @@ pub extern "C" fn dlclose(handle: *mut u8) -> i32 {
         return -1;
     }
     objs.remove(idx);
+    // **留证**：把归还的区间打出来。判据不是「没崩」，而是「反复装载仍落到同一个基址」
+    // ——若没真正 munmap，内核只能一直往上给新地址。
+    println!("[rtld] dlclose: 已归还映射 0x{:x}+0x{:x}（对象摘除）", base, len);
     unsafe { LAST_ERR = None };
     0
 }
@@ -1225,7 +1276,67 @@ pub extern "C" fn dlerror() -> *const u8 {
 const TLS_DESC_MAX: usize = 32;
 static mut TLS_DESC: [u64; TLS_DESC_MAX * 4] = [0; TLS_DESC_MAX * 4];
 static mut TLS_DESC_N: u64 = 0;
+/// 已分配的各模块块总量（TP 之下实际用掉多少）。
 static mut TLS_TOTAL: u64 = 0;
+/// 预留总量 = 启动期各模块的块 + `TLS_SURPLUS`。线程建块按它算大小，
+/// 这样**运行期才出现的模块**也有现成的地址空间（读 0，而不是 #PF）。
+static mut TLS_MAX: u64 = 0;
+/// 主线程的 TP。`dlopen` 一个带 TLS 的 `.so` 时往这一块里搬初始镜像——
+/// TP 不变，所以主线程**立刻**就能访问新模块的 `__thread` 变量。
+static mut TLS_TP: u64 = 0;
+/// 给**运行期装载**（dlopen）预留的 TLS 余量。
+///
+/// 为什么必须预留：initial-exec 的偏移是 `TP - tls_off` 的**固定值**，已经写进各模块
+/// 的 GOT 槽。运行期若改变已有模块的偏移，它们的 GOT 会**全部失效**。预留余量后，
+/// 新模块只是「占更低的地址」，老模块的偏移一个都不用动。余量用完就如实报错。
+const TLS_SURPLUS: u64 = 16 * 1024;
+
+/// 运行期第一次遇到带 `PT_TLS` 的 `.so` 时，**惰性**建出 TLS 区。
+///
+/// 为什么惰性：启动期闭包里没有任何模块带 `PT_TLS` 时（很常见——纯 C 程序 + 共享 libc），
+/// `setup_tls` 会直接返回，一个字节都不占。若为了「以后可能要 dlopen」而无条件建区，
+/// 每个动态程序都要多付一页 + 让 `fs_base` 变非零（那会把 libc 的 errno 从「进程兜底槽」
+/// 切到 TCB 路径，属于不必要的语义改变）。
+///
+/// 可靠性前提：惰性建区只发生在 `TLS_TP == 0`，即**没有任何模块已有 TLS 偏移**，
+/// 因此不存在「改了偏移让旧 GOT 失效」的问题。
+fn runtime_tls_area(need_off: u64) -> Option<u64> {
+    unsafe {
+        if TLS_TP != 0 {
+            return Some(TLS_TP);
+        }
+        const SLACK: u64 = 64;
+        let max = align_up_to(need_off + TLS_SURPLUS, 64);
+        let area = align_up_to(max + SLACK, 4096);
+        let base = boruix_std::libsys::mmap_prot(area, 3).ok()?;
+        let tp = base + max;
+        // TCB 自指针：与 `setup_tls` 同一约定（缺它 `%fs:0` 读到 0 ⇒ 负地址 #PF）。
+        core::ptr::write_volatile(tp as *mut u64, tp);
+        core::ptr::write_volatile((tp + 8) as *mut u64, 0);
+        core::ptr::write_volatile((tp + 16) as *mut u64, tp);
+        if boruix_std::libsys::set_fs_base(tp).is_err() {
+            return None;
+        }
+        TLS_MAX = max;
+        TLS_TP = tp;
+        println!("[rtld] 运行期建立 TLS 区：TP=0x{:x}（预留 {}+{} 字节）", tp, need_off, TLS_SURPLUS);
+        Some(tp)
+    }
+}
+/// 把某个模块的 TLS 布局追加进描述表（派生线程建块时按它搬初始镜像）。
+fn push_tls_desc(off: u64, size: u64, filesz: u64, init: u64) {
+    unsafe {
+        let n = TLS_DESC_N as usize;
+        if n >= TLS_DESC_MAX {
+            return;
+        }
+        TLS_DESC[n * 4] = off;
+        TLS_DESC[n * 4 + 1] = size;
+        TLS_DESC[n * 4 + 2] = filesz;
+        TLS_DESC[n * 4 + 3] = init;
+        TLS_DESC_N = (n + 1) as u64;
+    }
+}
 
 /// 给**派生线程**新建一块模块级 TLS，并把 `fs_base` 指过去。返回 0 成功。
 ///
@@ -1235,17 +1346,22 @@ static mut TLS_TOTAL: u64 = 0;
 /// 由 libc 的 `__boruix_tls_thread_init()` 经 `__boruix_tls_ops[0]` 调到这里
 /// （rtld 在装载结束时把自己的函数地址写进那个槽）。
 pub extern "C" fn tls_thread_build() -> i64 {
-    let total = unsafe { TLS_TOTAL };
-    if total == 0 {
+    let used = unsafe { TLS_TOTAL };
+    if used == 0 {
         return 0; // 没有任何模块带 PT_TLS：无事可做
     }
+    // **按 `TLS_MAX`（含余量）建块**，不是按当前用量：这样运行期 `dlopen` 进来的模块
+    // 在**已存在的线程**上也有一块现成（零）地址，读到 0 而不是 #PF。
+    // 代价：每个线程多占 TLS_SURPLUS。语义边界（已写进 KNOWN-LIMITS）：这些线程看不到
+    // 新模块的**初始值**——它们只保证「不崩、读到 0」。
     const SLACK: u64 = 64;
-    let area = align_up_to(total + SLACK, 4096);
+    let max = unsafe { TLS_MAX };
+    let area = align_up_to(max + SLACK, 4096);
     let base = match boruix_std::libsys::mmap_prot(area, 3) {
         Ok(a) => a,
         Err(_) => return -1,
     };
-    let tp = base + total;
+    let tp = base + max;
     unsafe {
         // TCB 头（与主线程 setup_tls 同一约定，缺它 %fs:0 读到 0 ⇒ 负地址 #PF）
         core::ptr::write_volatile(tp as *mut u64, tp);
