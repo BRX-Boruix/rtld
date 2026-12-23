@@ -307,14 +307,18 @@ fn map_anon_run(
     base: u64,
     va: u64,
     len: u64,
-    image: &[u8],
+    fd: u64,
     loads: &[&Phdr],
     order: &[usize],
     min_va: u64,
+    file_len: u64,
 ) -> Result<(), String> {
     if let Err(e) = boruix_std::libsys::mmap_fixed(va, len, 3) {
         return Err(alloc::format!("mmap_fixed(0x{:x},0x{:x}) 失败: {:?}", va, len, e));
     }
+    // **拷贝缓冲是复用的 4 KiB**：不再依赖「整个文件在内存里」，字节按需 `pread`。
+    let mut buf: Vec<u8> = Vec::new();
+    buf.resize(4096, 0);
     for &idx in order.iter() {
         let ph = loads[idx];
         let _ = base;
@@ -322,29 +326,74 @@ fn map_anon_run(
         let file_end = seg_start + ph.p_filesz;
         let lo = core::cmp::max(seg_start, va);
         let hi = core::cmp::min(file_end, va + len);
-        if lo < hi {
-            let off = (lo - seg_start) as usize;
-            if ph.p_offset as usize + off + (hi - lo) as usize > image.len() {
+        let mut cur = lo;
+        while cur < hi {
+            let off = (cur - seg_start) as u64;
+            let file_off = ph.p_offset + off;
+            if file_off >= file_len {
                 return Err("段内容越界".to_string());
             }
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    image.as_ptr().add(ph.p_offset as usize + off),
-                    lo as *mut u8,
-                    (hi - lo) as usize,
-                );
+            let want = core::cmp::min(hi - cur, core::cmp::min(buf.len() as u64, file_len - file_off)) as usize;
+            if want == 0 {
+                return Err("段内容越界".to_string());
             }
+            let n = boruix_std::libsys::pread(fd, &mut buf[..want], file_off)
+                .map_err(|e| alloc::format!("pread(off=0x{:x}) 失败: {:?}", file_off, e))?;
+            if n != want {
+                return Err(alloc::format!("pread 短读（要 {} 得 {}）", want, n));
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(buf.as_ptr(), cur as *mut u8, want);
+            }
+            cur += want as u64;
         }
     }
     Ok(())
 }
-fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
-    println!("[rtld-DIAG] load_object: {} ({} bytes)", path, image.len());
-    let h = parse_header(image)?;
+/// 只读「ELF 头 + 程序头」，其余字节一律按需 `pread`（**不再把整个文件读进堆**）。
+///
+/// 为什么改（2026-12-23）：此前 `read_to_end` 把整个 `.so` 读进 rtld 的堆再逐段拷贝——
+/// 290 KB 的 `libboruixc.so` 就是 **290 KB 堆 + 一次全量拷贝**。而真正需要拷贝的只有
+/// **可写段**：只读页直接文件映射（字节由内核页缓存供给），bss 一个字节都不用拷。
+/// 现在堆上只有一个 4 KiB 头 + 一个 4 KiB 拷贝缓冲。
+const HEAD_BYTES: usize = 4096;
+
+fn read_head(fd: u64, path: &str) -> Result<(Vec<u8>, u64), String> {
+    let file_len = boruix_std::libsys::lseek(fd, 0, 2)
+        .map_err(|e| alloc::format!("lseek({}) 失败: {:?}", path, e))?;
+    let mut head: Vec<u8> = Vec::new();
+    head.resize(HEAD_BYTES, 0);
+    let n = boruix_std::libsys::pread(fd, &mut head, 0)
+        .map_err(|e| alloc::format!("pread({}) 失败: {:?}", path, e))?;
+    head.truncate(n);
+    if head.len() < 64 {
+        return Err("ELF 头不足 64 字节".to_string());
+    }
+    // 程序头必须整段在已读部分里；不够就按 e_phoff + e_phnum*e_phentsize 再读一次。
+    let need = {
+        let h = parse_header(&head)?;
+        (h.e_phoff as usize).saturating_add((h.e_phentsize as usize).saturating_mul(h.e_phnum as usize))
+    };
+    if head.len() < need {
+        let want = core::cmp::min(need, file_len as usize);
+        head.resize(want, 0);
+        let n = boruix_std::libsys::pread(fd, &mut head, 0)
+            .map_err(|e| alloc::format!("pread({}) 失败: {:?}", path, e))?;
+        head.truncate(n);
+        if head.len() < need {
+            return Err(alloc::format!("程序头读不全（需 {} 字节，只读到 {}）", need, head.len()));
+        }
+    }
+    Ok((head, file_len))
+}
+
+fn load_object(fd: u64, file_len: u64, head: &[u8], path: &str) -> Result<Object, String> {
+    println!("[rtld-DIAG] load_object: {} ({} bytes, 头只读 {} 字节)", path, file_len, head.len());
+    let h = parse_header(head)?;
     if h.e_machine != 62 {
         return Err("不是 x86-64".to_string());
     }
-    let phdrs = parse_phdrs(image, &h)?;
+    let phdrs = parse_phdrs(head, &h)?;
     let loads: Vec<&Phdr> = phdrs.iter().filter(|p| p.p_type == 1).collect();
     if loads.is_empty() {
         return Err("没有 PT_LOAD".to_string());
@@ -384,7 +433,7 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
     order.sort_by_key(|&k| loads[k].p_vaddr);
     const PG: u64 = 4096;
     let npages = (span / PG) as usize;
-    let image_pages = align_up(image.len() as u64);
+    let image_pages = align_up(file_len);
     // 每页的规划结果：u64::MAX = 匿名；否则 = 该页在文件里的偏移。
     let mut p_off: Vec<u64> = Vec::new();
     let mut p_x: Vec<bool> = Vec::new();
@@ -473,7 +522,7 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
                     n_file += 0;
                     n_anon += 1;
                     anon_bytes += len;
-                    if let Err(e) = map_anon_run(base, va, len, image, &loads, &order, min_va) {
+                    if let Err(e) = map_anon_run(base, va, len, fd, &loads, &order, min_va, file_len) {
                         let _ = boruix_std::libsys::close(fd);
                         return Err(e);
                     }
@@ -488,7 +537,7 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
         } else {
             n_anon += 1;
             anon_bytes += len;
-            if let Err(e) = map_anon_run(base, va, len, image, &loads, &order, min_va) {
+            if let Err(e) = map_anon_run(base, va, len, fd, &loads, &order, min_va, file_len) {
                 let _ = boruix_std::libsys::close(fd);
                 return Err(e);
             }
@@ -514,7 +563,15 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
             continue;
         }
         let seg_va = base + (ph.p_vaddr - min_va);
-        let src = unsafe { core::slice::from_raw_parts(image.as_ptr().add(ph.p_offset as usize), n) };
+        // 自检的「映像一侧」也按需读：复用同一块 4 KiB 缓冲，避免为了比对再把整文件读进来。
+        let mut cmp: Vec<u8> = Vec::new();
+        cmp.resize(n, 0);
+        let got = boruix_std::libsys::pread(fd, &mut cmp, ph.p_offset)
+            .map_err(|e| alloc::format!("自检 pread 失败: {:?}", e))?;
+        if got != n {
+            return Err(alloc::format!("自检短读（要 {} 得 {}）", n, got));
+        }
+        let src = &cmp[..];
         let dst = unsafe { core::slice::from_raw_parts(seg_va as *const u8, n) };
         let mut bad = usize::MAX;
         for kk in 0..n {
@@ -552,7 +609,7 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
         base,
         bias: base.wrapping_sub(min_va),
         entry: {
-            let e = rd_u64(image, 24);
+            let e = rd_u64(head, 24);
             if e == 0 { 0 } else { base.wrapping_add(e.wrapping_sub(min_va)) }
         },
         map_len: span,
@@ -613,6 +670,24 @@ fn find_library(name: &str, dir: &str) -> Option<String> {
     None
 }
 
+/// 打开、读头、装载、关文件——**装载一个路径的唯一入口**。
+///
+/// 把「open + read_head + load_object + close」收在一处：三处调用（主程序、依赖、dlopen）
+/// 任何一处忘了关 fd 就是泄漏，忘了读头就是空指针。
+fn load_path(path: &str) -> Result<Object, String> {
+    let fd = boruix_std::libsys::open(
+        path,
+        boruix_std::libsys::OpenFlags::READ_ONLY,
+        boruix_std::libsys::Permissions { readable: false, writable: false, executable: false, system_only: false },
+    )
+    .map_err(|e| alloc::format!("open({}) 失败: {:?}", path, e))?;
+    let r = (|| {
+        let (head, file_len) = read_head(fd, path)?;
+        load_object(fd, file_len, &head, path)
+    })();
+    let _ = boruix_std::libsys::close(fd);
+    r
+}
 /// 递归装载（广度优先）：返回全部对象，第 0 个是主对象。
 fn load_closure(main_path: &str) -> Result<Vec<Object>, String> {
     let dir = match main_path.rfind('/') {
@@ -620,9 +695,7 @@ fn load_closure(main_path: &str) -> Result<Vec<Object>, String> {
         None => ".",
     };
     let mut objs: Vec<Object> = Vec::new();
-    let image = boruix_std::fs::read_to_end(main_path)
-        .map_err(|e| alloc::format!("读取 {} 失败: {:?}", main_path, e))?;
-    objs.push(load_object(&image, main_path)?);
+    objs.push(load_path(main_path)?);
     let mut i = 0usize;
     while i < objs.len() {
         // 收集本对象的 DT_NEEDED（值是指向 STRTAB 的偏移，故须经该对象的 STRTAB 解读）。
@@ -648,9 +721,7 @@ fn load_closure(main_path: &str) -> Result<Vec<Object>, String> {
                 ));
             };
             println!("[rtld] 装载依赖 {} -> {}", name, full);
-            let img = boruix_std::libsys::read_to_end(&full)
-                .map_err(|e| alloc::format!("读取 {} 失败: {:?}", full, e))?;
-            objs.push(load_object(&img, &full)?);
+            objs.push(load_path(&full)?);
         }
         i += 1;
     }
@@ -1016,14 +1087,7 @@ pub extern "C" fn dlopen(path: *const u8, flags: i32) -> *mut u8 {
         set_err(&alloc::format!("dlopen: {} 未装载（RTLD_NOLOAD 不装载）", p));
         return core::ptr::null_mut();
     }
-    let img = match boruix_std::fs::read_to_end(&p) {
-        Ok(v) => v,
-        Err(_) => {
-            set_err(&alloc::format!("dlopen: 读不到 {}", p));
-            return core::ptr::null_mut();
-        }
-    };
-    let mut o = match load_object(&img, &p) {
+    let mut o = match load_path(&p) {
         Ok(o) => o,
         Err(e) => {
             set_err(&alloc::format!("dlopen: 装载 {} 失败: {}", p, e));
