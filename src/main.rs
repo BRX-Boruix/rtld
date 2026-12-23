@@ -590,6 +590,15 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
             // 用于 ifunc（同一符号按运行时条件选实现）。
             // **初始执行模型 TLS**：写入「符号偏移 − tls_off」（负数，相对 TP）。
             R_X86_64_TPOFF64 => {
+                // 纯诊断：打印每次 TLS 重定位的落点与值（不改变任何语义）。
+                {
+                    let s0 = symtab + (r_sym as u64) * 24;
+                    let sv = unsafe { *((s0 + 8) as *const u64) };
+                    println!(
+                        "[rtld] TLS-RELOC tpoff64 slot=0x{:x} symval=0x{:x} tls_off=0x{:x} -> 0x{:x}",
+                        r_offset, sv, obj.tls_off, sv.wrapping_sub(obj.tls_off)
+                    );
+                }
                 let s = symtab + (r_sym as u64) * 24;
                 let st_value = unsafe { *((s + 8) as *const u64) };
                 let v = (st_value as i64).wrapping_sub(obj.tls_off as i64) as u64;
