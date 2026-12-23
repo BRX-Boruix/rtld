@@ -499,7 +499,12 @@ fn load_closure(main_path: &str) -> Result<Vec<Object>, String> {
                 continue; // 已装载（按文件名去重，够本阶段用）
             }
             let Some(full) = find_library(&name, dir) else {
-                return Err(alloc::format!("找不到依赖库 {}", name));
+                // **报出查找过的路径**（D5）：只说「找不到」会让使用者不知道往哪放。
+                // 顺序即语义（程序目录优先、其次系统目录），所以按同样顺序列出。
+                return Err(alloc::format!(
+                    "找不到依赖库 {}（已查找：{}/{}、/libraries/{}）",
+                    name, dir, name, name
+                ));
             };
             println!("[rtld] 装载依赖 {} -> {}", name, full);
             let img = boruix_std::libsys::read_to_end(&full)
