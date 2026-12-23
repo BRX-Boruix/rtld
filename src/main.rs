@@ -299,61 +299,78 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
         Ok(f) => f,
         Err(e) => return Err(alloc::format!("open({}) 失败: {:?}", path, e)),
     };
+    // ---- 整段映射 + 拷贝 + 按页权限（2026-12-23 定稿）----
+    //
+    // 三次失败后的结论：**逐段映射的抽象假设（一页只属于一个段）在 ELF 里不成立**。
+    // 一页可被两个段共享（GNU_RELRO、动态节、PIE 头部），逐段映射必然漏页或权限冲突：
+    //   - 把前段上界裁到后段起点 ⇒ 该页谁都没映（`#PF err=0x4`）；
+    //   - 按上界推进 ⇒ 共享页权限冲突（`#PF err=0x15`，页存在但不可取指）。
+    //
+    // 定稿：整个 span 一次匿名映射成 RW，拷全部段内容、bss 补零，
+    // 再**按页的权限并集**用 mprotect 分段收紧。页必然全在、每页只映一次、权限取并集。
+    //
+    // 诚实代价：失去「只读段直接文件映射、跨进程共享物理页」（A2-2 的收益），
+    // 那是需要精确页归属的后续优化；当前先把功能做对。
+    if let Err(e) = boruix_std::libsys::mmap_fixed(base, span, 3) {
+        let _ = boruix_std::libsys::close(fd);
+        return Err(alloc::format!("mmap_fixed(span=0x{:x}) 失败: {:?}", span, e));
+    }
     let mut order: Vec<usize> = (0..loads.len()).collect();
     order.sort_by_key(|&k| loads[k].p_vaddr);
-    for (pos, &idx) in order.iter().enumerate() {
+    for &idx in order.iter() {
         let p = loads[idx];
         let seg_va = base + (p.p_vaddr - min_va);
-        let start = align_down(seg_va);
-        let mut end = align_up(seg_va + p.p_memsz);
-        if pos + 1 < order.len() {
-            let nx_start = align_down(base + (loads[order[pos + 1]].p_vaddr - min_va));
-            if nx_start < end { end = nx_start; }
-        }
-        if end <= start { continue; }
-        let len = end - start;
-        if p.p_flags & 2 != 0 {
-            if let Err(e) = boruix_std::libsys::mmap_fixed(start, len, 3) {
-                let _ = boruix_std::libsys::close(fd);
-                return Err(alloc::format!("mmap_fixed(0x{:x}) 失败: {:?}", start, e));
-            }
-            if p.p_offset as usize + p.p_filesz as usize > image.len() {
-                let _ = boruix_std::libsys::close(fd);
-                return Err("段内容越界".to_string());
-            }
-            let c_lo = core::cmp::max(seg_va, start);
-            let c_hi = core::cmp::min(seg_va + p.p_filesz, end);
-            if c_hi > c_lo {
-                unsafe {
-                    let n = (c_hi - c_lo) as usize;
-                    let src = image.as_ptr().add((p.p_offset + (c_lo - seg_va)) as usize);
-                    core::ptr::copy_nonoverlapping(src, c_lo as *mut u8, n);
-                }
-            }
-            let z_lo = core::cmp::max(seg_va + p.p_filesz, start);
-            let z_hi = core::cmp::min(seg_va + p.p_memsz, end);
-            if z_hi > z_lo { unsafe { core::ptr::write_bytes(z_lo as *mut u8, 0, (z_hi - z_lo) as usize) }; }
-        } else {
-            if p.p_offset % 4096 != p.p_vaddr % 4096 {
-                let _ = boruix_std::libsys::close(fd);
-                return Err(alloc::format!("段 0x{:x} p_offset/p_vaddr 页内不一致", p.p_vaddr));
-            }
-            let foff = align_down(p.p_offset) + (start - align_down(seg_va));
-            let prot = 1u64 | if p.p_flags & 1 != 0 { 4 } else { 0 };
-            if let Err(e) = boruix_std::libsys::mmap_file_fixed(fd, foff, len, prot, start) {
-                let _ = boruix_std::libsys::close(fd);
-                return Err(alloc::format!("mmap_file_fixed(0x{:x},off=0x{:x},len=0x{:x},prot={}) 失败: {:?}", start, foff, len, prot, e));
-            }
-        }
-        // **权限收紧必须用与映射相同的边界**（2026-12-22 实测得出的结论）：
-        // 内核 `protect_user` 要求区间落在**单个已有区域内**，而本循环为每段各建一个区域；
-        // 用同一组 start/len 必然命中。此前用未裁剪的 `align_up(va+memsz)` 会跨出本段区域，
-        // 得到 `mprotect(...) 失败: NotFound`。
-        if let Err(e) = boruix_std::libsys::mprotect(start, len, prot_of(p.p_flags)) {
+        if p.p_offset as usize + p.p_filesz as usize > image.len() {
             let _ = boruix_std::libsys::close(fd);
-            return Err(alloc::format!("mprotect(0x{:x},0x{:x}) 失败: {:?}", start, len, e));
+            return Err("段内容越界".to_string());
+        }
+        let n = p.p_filesz as usize;
+        if n > 0 {
+            unsafe {
+                let src = image.as_ptr().add(p.p_offset as usize);
+                core::ptr::copy_nonoverlapping(src, seg_va as *mut u8, n);
+            }
+        }
+        let bss = (p.p_memsz - p.p_filesz) as usize;
+        if bss > 0 {
+            unsafe { core::ptr::write_bytes((seg_va + p.p_filesz) as *mut u8, 0, bss) };
         }
     }
+    // 按页合并权限后分段收紧。
+    const PG: u64 = 4096;
+    let npages = (span / PG) as usize;
+    let mut cov: Vec<u8> = Vec::new();
+    for _ in 0..npages { cov.push(0u8); }
+    for &idx in order.iter() {
+        let p = loads[idx];
+        let s = align_down(base + (p.p_vaddr - min_va));
+        let e = align_up(base + (p.p_vaddr - min_va) + p.p_memsz);
+        let mut a2 = s;
+        while a2 < e {
+            let k = ((a2 - base) / PG) as usize;
+            if k < npages {
+                if p.p_flags & 2 != 0 { cov[k] |= 2; }
+                if p.p_flags & 1 != 0 { cov[k] |= 4; }
+            }
+            a2 += PG;
+        }
+    }
+    let mut k = 0usize;
+    while k < npages {
+        let cls = cov[k];
+        let mut k2 = k + 1;
+        while k2 < npages && cov[k2] == cls { k2 += 1; }
+        let start = base + (k as u64) * PG;
+        let len = ((k2 - k) as u64) * PG;
+        let prot = 1u64 | if cls & 2 != 0 { 2 } else { 0 } | if cls & 4 != 0 { 4 } else { 0 };
+        if let Err(e) = boruix_std::libsys::mprotect(start, len, prot) {
+            let _ = boruix_std::libsys::close(fd);
+            return Err(alloc::format!("mprotect(0x{:x},prot={}) 失败: {:?}", start, prot, e));
+        }
+        k = k2;
+    }
+    let _ = boruix_std::libsys::close(fd);
+
     println!("[rtld-DIAG] {} segments mapped, base=0x{:x}", order.len(), base);
     let _ = boruix_std::libsys::close(fd);
 
