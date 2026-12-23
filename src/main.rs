@@ -952,15 +952,30 @@ fn main() {
         return;
     }
     println!("[rtld] 转移到入口 @ 0x{:x}", entry);
-    let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(entry) };
-    let r = f();
-    println!("[rtld] 程序返回 {}", r);
-    println!(
-        "[rtld] 判定: {}",
-        if r == 1 {
-            "通过（跨模块调用打通）"
-        } else {
-            "失败"
+    // **必须给程序一段自己的栈**（2026-12-23 实测结论）：
+    //
+    // 若直接在 rtld 的栈上跳入口，两者共用同一段栈——程序一启动就把它压穿，
+    // 表现是 `#PF err=0x4` 且 `cr2` 落在**栈地址**（实测 `fault_addr=0x7fff02013780`），
+    // 而不是代码地址。共用栈还会让程序的崩溃污染 rtld 自己的调用栈。
+    const PROG_STACK: u64 = 1 << 20; // 1 MiB
+    let stk = match boruix_std::libsys::mmap_prot(PROG_STACK, 3) {
+        Ok(a) => a,
+        Err(e) => {
+            println!("[rtld] 分配程序栈失败: {:?}", e);
+            return;
         }
-    );
+    };
+    let sp = (stk + PROG_STACK - 64) & !15u64;
+    println!("[rtld] 程序栈 0x{:x}..0x{:x} (1 MiB)，切换到入口", stk, stk + PROG_STACK);
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {sp}",
+            "xor rbp, rbp",
+            "call {f}",
+            "ud2",
+            sp = in(reg) sp,
+            f = in(reg) entry,
+            options(noreturn)
+        );
+    }
 }
