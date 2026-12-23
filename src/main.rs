@@ -546,6 +546,23 @@ fn resolve(objs: &[Object], name: &str) -> Option<u64> {
 }
 
 /// 应用一段重定位表（.rela.dyn 或 .rela.plt）。
+/// TLS 重定位写过的槽（**仅诊断用**）：用来发现「同一 GOT 槽被后续重定位覆盖」。
+static mut TLS_SLOTS: [u64; 8] = [0; 8];
+static mut TLS_N: usize = 0;
+
+fn tls_note(slot: u64) {
+    unsafe {
+        if TLS_N < 8 {
+            TLS_SLOTS[TLS_N] = slot;
+            TLS_N += 1;
+        }
+    }
+}
+
+fn tls_overwritten(slot: u64) -> bool {
+    unsafe { TLS_SLOTS[..TLS_N.min(8)].iter().any(|&s| s == slot) }
+}
+
 fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<usize, String> {
     let relaent = dyn_get(&obj.dyn_, DT_RELAENT).unwrap_or(24);
     if relaent != 24 {
@@ -564,6 +581,9 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
         let r_sym = (r_info >> 32) as usize;
         match r_type {
             R_X86_64_RELATIVE => {
+                if tls_overwritten(r_offset) {
+                    println!("[rtld] OVERWRITE relative slot=0x{:x}", r_offset);
+                }
                 unsafe { *((obj.bias + r_offset) as *mut u64) = obj.bias.wrapping_add(r_addend) };
                 n += 1;
             }
@@ -603,6 +623,7 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
             // 用于 ifunc（同一符号按运行时条件选实现）。
             // **初始执行模型 TLS**：写入「符号偏移 − tls_off」（负数，相对 TP）。
             R_X86_64_TPOFF64 => {
+                tls_note(r_offset);
                 // 纯诊断：打印每次 TLS 重定位的落点与值（不改变任何语义）。
                 {
                     let s0 = symtab + (r_sym as u64) * 24;
