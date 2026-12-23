@@ -49,6 +49,7 @@ struct Phdr {
     p_vaddr: u64,
     p_filesz: u64,
     p_memsz: u64,
+    p_align: u64,
 }
 
 fn rd_u16(b: &[u8], off: usize) -> u16 {
@@ -102,6 +103,7 @@ fn parse_phdrs(b: &[u8], h: &ElfHeader) -> Result<Vec<Phdr>, String> {
             p_vaddr: rd_u64(b, off + 16),
             p_filesz: rd_u64(b, off + 32),
             p_memsz: rd_u64(b, off + 40),
+        p_align: rd_u64(b, off + 48),
         });
     }
     Ok(v)
@@ -150,11 +152,24 @@ const R_X86_64_GLOB_DAT: u32 = 6;
 const R_X86_64_JUMP_SLOT: u32 = 7;
 const R_X86_64_RELATIVE: u32 = 8;
 const R_X86_64_IRELATIVE: u32 = 37;
+const R_X86_64_TPOFF64: u32 = 18;
+const R_X86_64_DTPMOD64: u32 = 16;
+const R_X86_64_DTPOFF64: u32 = 17;
 
 /// 该 DT tag 的值是否为**虚拟地址**（装载后须加基址才能解引用）。
 ///
 /// 非地址型（SIZE/ENT/NEEDED/COUNT/SONAME）是标量或字符串表偏移，**不得**加基址。
 /// 这是 ELF 规范事实，集中在此单点（S15）。
+/// 向上对齐到 `a`（a 必须是 2 的幂，且 >= 1）。
+fn align_up_to(v: u64, a: u64) -> u64 {
+    if a <= 1 { return v; }
+    (v + a - 1) & !(a - 1)
+}
+
+/// TLS 分配游标：每个带 PT_TLS 的模块在装载时顺序领取 `tls_off`。
+/// 单进程单次装载，故用静态变量而不加锁（与既有 OBJECTS 同风格）。
+static mut TLS_CURSOR: u64 = 0;
+
 fn is_dynamic_addr(tag: u64) -> bool {
     matches!(tag, 3 | 4 | 5 | 6 | 7 | 12 | 13 | 17 | 23 | 25 | 26 | 0x6ffffef5)
 }
@@ -226,6 +241,13 @@ struct Object {
     /// initial-exec 的偏移必须在进程启动时确定，运行期追加会改变已有模块的偏移
     /// （已装载模块的 GOT 槽全部失效）。
     has_tls: bool,
+    /// 该模块 TLS 块**距 TP 的偏移**（块首 = TP - tls_off），加载时顺序分配。
+    tls_off: u64,
+    /// TLS 块大小（已按对齐取整）。
+    tls_size: u64,
+    /// TLS 初始化镜像在镜像内的**实际地址**与其长度（来自 PT_TLS 的 p_vaddr/p_filesz）。
+    tls_init: u64,
+    tls_filesz: u64,
     /// dlopen 句柄 id（稳定标识，不随对象表增删而变）。
     ///
     /// 为什么不是「表下标 + 1」：dlclose 会把对象移出表，下标随之漂移；用稳定 id 才能让
@@ -395,6 +417,31 @@ fn load_object(image: &[u8], path: &str) -> Result<Object, String> {
         map_len: span,
         dyn_,
         has_tls: phdrs.iter().any(|p| p.p_type == 7),
+        tls_off: {
+            // 顺序分配：每个模块的块紧放在前一个之下（块首 = TP - tls_off）。
+            let tls_seg = phdrs.iter().find(|p| p.p_type == 7);
+            match tls_seg {
+                Some(s) => {
+                    let align = core::cmp::max(s.p_align, 16);
+                    let size = align_up_to(s.p_memsz, align);
+                    let off = unsafe { TLS_CURSOR + size };
+                    unsafe { TLS_CURSOR = off };
+                    off
+                }
+                None => 0,
+            }
+        },
+        tls_size: phdrs
+            .iter()
+            .find(|p| p.p_type == 7)
+            .map(|s| align_up_to(s.p_memsz, core::cmp::max(s.p_align, 16)))
+            .unwrap_or(0),
+        tls_init: phdrs
+            .iter()
+            .find(|p| p.p_type == 7)
+            .map(|s| base + (s.p_vaddr - min_va))
+            .unwrap_or(0),
+        tls_filesz: phdrs.iter().find(|p| p.p_type == 7).map(|s| s.p_filesz).unwrap_or(0),
         // 句柄与引用计数由调用方决定：启动期装载给 -1（永久），dlopen 给 1。
         handle: 0,
         refs: 0,
@@ -541,6 +588,25 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
             }
             // 间接相对：调用 (base + A) 处的解析函数，把返回值写回。
             // 用于 ifunc（同一符号按运行时条件选实现）。
+            // **初始执行模型 TLS**：写入「符号偏移 − tls_off」（负数，相对 TP）。
+            R_X86_64_TPOFF64 => {
+                let s = symtab + (r_sym as u64) * 24;
+                let st_value = unsafe { *((s + 8) as *const u64) };
+                let v = (st_value as i64).wrapping_sub(obj.tls_off as i64) as u64;
+                unsafe { *((obj.bias + r_offset) as *mut u64) = v };
+                n += 1;
+            }
+            // 一般动态模型：`DTPMOD64` 写模块号，`DTPOFF64` 写符号在块内的偏移。
+            R_X86_64_DTPMOD64 => {
+                unsafe { *((obj.bias + r_offset) as *mut u64) = 1 };
+                n += 1;
+            }
+            R_X86_64_DTPOFF64 => {
+                let s = symtab + (r_sym as u64) * 24;
+                let st_value = unsafe { *((s + 8) as *const u64) };
+                unsafe { *((obj.bias + r_offset) as *mut u64) = st_value };
+                n += 1;
+            }
             R_X86_64_IRELATIVE => {
                 let f: extern "C" fn() -> u64 = unsafe { core::mem::transmute(obj.bias + r_addend) };
                 let v = f();
@@ -568,6 +634,48 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
         off += 24;
     }
     Ok(n)
+}
+
+/// 为所有带 `PT_TLS` 的模块建立 TLS 块，并把 `fs_base` 指向 TP。
+///
+/// 布局（x86-64 initial-exec 约定）：各模块的块**位于 TP 之下**，块首 = `TP - tls_off`。
+/// `TPOFF64` 重定位写入的就是「符号在其块内的偏移 − tls_off」（负数）。
+fn setup_tls(objs: &[Object]) -> Result<(), String> {
+    let total = unsafe { TLS_CURSOR };
+    if total == 0 {
+        return Ok(()); // 没有模块用 TLS
+    }
+    const SLACK: u64 = 64;
+    let area = align_up_to(total + SLACK, 4096);
+    let base = match boruix_std::libsys::mmap_prot(area, 3) {
+        Ok(a) => a,
+        Err(e) => return Err(alloc::format!("TLS 区分配({}) 失败: {:?}", area, e)),
+    };
+    let tp = base + total + SLACK;
+    for o in objs {
+        if o.tls_off == 0 {
+            continue;
+        }
+        let dst = tp - o.tls_off;
+        if o.tls_filesz > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    o.tls_init as *const u8,
+                    dst as *mut u8,
+                    o.tls_filesz as usize,
+                )
+            };
+        }
+        let rest = (o.tls_size - o.tls_filesz) as usize;
+        if rest > 0 {
+            unsafe { core::ptr::write_bytes((dst + o.tls_filesz) as *mut u8, 0, rest) };
+        }
+    }
+    if let Err(e) = boruix_std::libsys::set_fs_base(tp) {
+        return Err(alloc::format!("set_fs_base(0x{:x}) 失败: {:?}", tp, e));
+    }
+    println!("[rtld] TLS: {} 字节，TP=0x{:x}", total, tp);
+    Ok(())
 }
 
 fn relocate_all(objs: &[Object]) -> Result<usize, String> {
@@ -934,6 +1042,10 @@ fn main() {
     println!("[rtld] 共装载 {} 个对象", objs.len());
     for (i, o) in objs.iter().enumerate() {
         println!("[rtld]   [{}] {} base=0x{:x}", i, o.path, o.base);
+    }
+    if let Err(e) = setup_tls(&objs) {
+        println!("[rtld] TLS 建立失败: {}", e);
+        return;
     }
     match relocate_all(&objs) {
         Ok(n) => println!("[rtld] 已应用 {} 个重定位", n),
