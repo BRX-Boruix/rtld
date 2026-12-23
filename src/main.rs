@@ -269,6 +269,12 @@ struct Object {
     refs: i32,
     /// RTLD_NODELETE：置位时引用计数归零也**不摘除**对象。
     nodelete: bool,
+    /// 可写段里**文件支持**的那段 vaddr 区间 `[lo, hi)`（`hi <= lo` 表示没有）。
+    ///
+    /// 只用于评估「可写段改用 COW 文件映射能省多少页」：这区间里**没被重定位写过**的页
+    /// 才是能跨进程共享的部分。
+    wfile_lo: u64,
+    wfile_hi: u64,
 }
 
 impl Object {
@@ -644,6 +650,26 @@ fn load_object(fd: u64, file_len: u64, head: &[u8], path: &str) -> Result<Object
         handle: 0,
         refs: 0,
         nodelete: false,
+        wfile_lo: {
+            let mut lo = u64::MAX;
+            let mut any = false;
+            for p in loads.iter() {
+                if p.p_flags & 2 != 0 && p.p_filesz > 0 {
+                    lo = core::cmp::min(lo, align_down(p.p_vaddr));
+                    any = true;
+                }
+            }
+            if any { lo } else { u64::MAX }
+        },
+        wfile_hi: {
+            let mut hi = 0u64;
+            for p in loads.iter() {
+                if p.p_flags & 2 != 0 && p.p_filesz > 0 {
+                    hi = core::cmp::max(hi, align_up(p.p_vaddr + p.p_filesz));
+                }
+            }
+            hi
+        },
     })
 }
 
@@ -767,6 +793,55 @@ fn tls_overwritten(slot: u64) -> bool {
     unsafe { TLS_SLOTS[..TLS_N.min(8)].iter().any(|&s| s == slot) }
 }
 
+/// 重定位**写过的对象内页号**位图（诊断用，1100 页以内）。
+///
+/// 用途：把「可写段改用 COW 文件映射能省多少」从推断变成数字——`未写过的可写文件页` 才是
+/// 能跨进程共享的那部分。`.got`/`.data.rel.ro` 只要被写，COW 就会立刻破掉。
+const WTP_MAX_PAGES: usize = 1100;
+static mut WTP_BITS: [u64; (WTP_MAX_PAGES + 63) / 64] = [0; (WTP_MAX_PAGES + 63) / 64];
+
+fn wtp_note(r_offset: u64) {
+    let pg = (r_offset / 4096) as usize;
+    if pg < WTP_MAX_PAGES {
+        unsafe {
+            let p = core::ptr::addr_of_mut!(WTP_BITS);
+            (*p)[pg / 64] |= 1u64 << (pg % 64);
+        }
+    }
+}
+
+/// 打印重定位写过的页号 + 给定区间里有多少页**没被写过**。
+fn wtp_report(lo: u64, hi: u64) {
+    unsafe {
+        let p = core::ptr::addr_of_mut!(WTP_BITS);
+        let mut written: Vec<u64> = Vec::new();
+        for pg in 0..WTP_MAX_PAGES {
+            if (*p)[pg / 64] & (1u64 << (pg % 64)) != 0 {
+                written.push((pg as u64) * 4096);
+            }
+        }
+        let lo_pg = lo / 4096;
+        let hi_pg = (hi + 4095) / 4096;
+        let mut total = 0u64;
+        let mut untouch = 0u64;
+        let mut q = lo_pg;
+        while q < hi_pg {
+            total += 1;
+            if (*p)[(q as usize) / 64] & (1u64 << (q % 64)) == 0 {
+                untouch += 1;
+            }
+            q += 1;
+        }
+        println!(
+            "[rtld-DIAG] 重定位写过 {} 个不同页；可写文件区间 [0x{:x},0x{:x}) 共 {} 页，其中**没被写过**的 {} 页（这才是 COW 文件映射能省的上限）",
+            written.len(),
+            lo,
+            hi,
+            total,
+            untouch
+        );
+    }
+}
 fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<usize, String> {
     let relaent = dyn_get(&obj.dyn_, DT_RELAENT).unwrap_or(24);
     if relaent != 24 {
@@ -782,6 +857,7 @@ fn apply_range(obj: &Object, objs: &[Object], rela: u64, relasz: u64) -> Result<
         let r_info = unsafe { *((e + 8) as *const u64) };
         let r_addend = unsafe { *((e + 16) as *const u64) };
         let r_type = (r_info & 0xffff_ffff) as u32;
+        wtp_note(r_offset);
         let r_sym = (r_info >> 32) as usize;
         match r_type {
             R_X86_64_RELATIVE => {
@@ -980,6 +1056,14 @@ fn setup_tls(objs: &[Object]) -> Result<(), String> {
 fn relocate_all(objs: &[Object]) -> Result<usize, String> {
     let mut total = 0usize;
     for o in objs {
+        // 每对象清一次「写过的页」位图：r_offset 是**对象内相对地址**，不同对象的同名页号会撞，
+        // 不区分就会把别人的写记到本对象头上（评估 COW 收益时那会得出错误结论）。
+        unsafe {
+            let p = core::ptr::addr_of_mut!(WTP_BITS);
+            for w in (*p).iter_mut() {
+                *w = 0;
+            }
+        }
         if let (Some(rela), Some(sz)) = (dyn_get(&o.dyn_, DT_RELA), dyn_get(&o.dyn_, DT_RELASZ)) {
             total += apply_range(o, objs, rela, sz)?;
         }
@@ -987,6 +1071,9 @@ fn relocate_all(objs: &[Object]) -> Result<usize, String> {
             (dyn_get(&o.dyn_, DT_JMPREL), dyn_get(&o.dyn_, DT_PLTRELSZ))
         {
             total += apply_range(o, objs, jmprel, sz)?;
+        }
+        if o.wfile_hi > o.wfile_lo {
+            wtp_report(o.wfile_lo, o.wfile_hi);
         }
     }
     Ok(total)
